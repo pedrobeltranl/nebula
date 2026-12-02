@@ -158,7 +158,11 @@ class Aggregator(ABC):
                 await self._aggregation_done_lock.release_async()
 
         await self.us.stop_notifying_updates()
-        updates = await self.us.get_round_updates(target_round=self.engine.round)
+        reset_round = getattr(self.engine, "_head_reset_applied_round", None)
+        updates = await self.us.get_round_updates(
+            target_round=self.engine.round, min_round=(reset_round + 1) if reset_round is not None else None,
+            min_round_by_source=self.engine._reset_update_thresholds() if reset_round is not None else None,
+        )
         if not updates:
             logging.info(f"🔄  get_aggregation | No updates has been received..resolving conflict to continue...")
             updates = {self._addr: await self.engine.resolve_missing_updates()}
@@ -171,6 +175,40 @@ class Aggregator(ABC):
 
         agg_event = AggregationEvent(updates, self._federation_nodes, missing_nodes)
         await EventManager.get_instance().publish_node_event(agg_event)
+
+        # Containment: a node convicted by the honeypot must never contribute to the aggregate. The
+        # reputation filter is skipped whenever the honeypot defense is enabled, and the network
+        # blacklist expires after BLACKLIST_EXPIRATION_TIME, so neither of them is enough on its own.
+        reputation = getattr(self.engine, "_reputation", None)
+        blocked = set(getattr(reputation, "permanently_blocked", None) or ()) | set(getattr(self.engine, "blacklist", None) or ())
+        dropped = [node for node in list(updates) if node in blocked]
+        for node in dropped:
+            updates.pop(node)
+        if dropped:
+            logging.info(f"🛡️  get_aggregation | Excluding blocked nodes from aggregation: {dropped}")
+            if not updates:
+                updates = {self._addr: await self.engine.resolve_missing_updates()}
+
+        # Honeypot-guided reseed: a victim drops its own (contaminated) model from this aggregation
+        # and restarts from its clean neighbours' aggregate (see Engine._check_reseed_verification).
+        pending = getattr(self.engine, "_reseed_pending", None)
+        if pending and pending.get("reseeded_round") is None and self._addr in updates:
+            cleanup = set(getattr(self.engine, "_cleanup_set", ()) or ())
+            others = [n for n in updates if n != self._addr and n not in cleanup]
+            if others:
+                for n in list(updates):
+                    if n not in others:
+                        updates.pop(n)
+                pending["reseeded_round"] = await self.engine.get_round()
+                logging.warning(f"🌱 get_aggregation | Reseed: own model dropped, aggregating clean neighbours {others}")
+
+        if "ledger" in self.engine._strategy_flags():
+            from nebula.core.unlearning_v11 import record_ledger
+            try:
+                record_ledger(self.engine, updates)
+            except Exception as e:
+                logging.warning(f"get_aggregation | could not record ledger: {e}")
+
         aggregated_result = self.run_aggregation(updates)
         return aggregated_result
 

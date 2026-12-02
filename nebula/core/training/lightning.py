@@ -333,11 +333,20 @@ class Lightning:
         try:
             self.create_trainer()
             logging.info(f"{'=' * 10} [Training] Started (check training logs for progress) {'=' * 10}")
-            await asyncio.wait_for(asyncio.to_thread(self._train_sync), timeout=300)  # 5 minute timeout
+            # A timed-out to_thread() keeps running (threads cannot be cancelled); continuing while it
+            # still uses the model made the next phase run a second trainer on the same model/datamodule
+            # concurrently and froze the whole node (2026-10-16 node 6, 2026-10-19 node 3: round 0
+            # testing took ~302 s under heavy CPU load, then the node never logged again and the
+            # frontend queue waited for it for days). So on timeout only warn, then wait for the thread
+            # to actually finish before returning.
+            job = asyncio.ensure_future(asyncio.to_thread(self._train_sync))
+            try:
+                await asyncio.wait_for(asyncio.shield(job), timeout=300)
+            except asyncio.TimeoutError:
+                logging_training.error("Training exceeded 300 seconds; waiting for it to finish before continuing.")
+                logging.error("Training exceeded 300 seconds; waiting for it to finish before continuing.")
+                await job
             logging.info(f"{'=' * 10} [Training] Finished (check training logs for progress) {'=' * 10}")
-        except asyncio.TimeoutError:
-            logging_training.error(f"Training timeout after 300 seconds. Model may be stuck in training loop.")
-            logging.error(f"Training timeout after 300 seconds. Continuing to next round.")
         except Exception as e:
             logging_training.error(f"Error training model: {e}")
             logging_training.error(traceback.format_exc())
@@ -355,13 +364,17 @@ class Lightning:
         try:
             self.create_trainer()
             logging.info(f"{'=' * 10} [Testing] Started (check training logs for progress) {'=' * 10}")
-            loss, accuracy = await asyncio.wait_for(asyncio.to_thread(self._test_sync), timeout=300)  # 5 minute timeout
+            # Same as train(): never continue while the testing thread is still running (see train()).
+            job = asyncio.ensure_future(asyncio.to_thread(self._test_sync))
+            try:
+                loss, accuracy = await asyncio.wait_for(asyncio.shield(job), timeout=300)
+            except asyncio.TimeoutError:
+                logging_training.error("Testing exceeded 300 seconds; waiting for it to finish before continuing.")
+                logging.error("Testing exceeded 300 seconds; waiting for it to finish before continuing.")
+                loss, accuracy = await job
             logging.info(f"{'=' * 10} [Testing] Finished (check training logs for progress) {'=' * 10}")
             tme = TestMetricsEvent(loss, accuracy)
             await EventManager.get_instance().publish_addonevent(tme)
-        except asyncio.TimeoutError:
-            logging_training.error(f"Testing timeout after 300 seconds. Model may be stuck in testing loop.")
-            logging.error(f"Testing timeout after 300 seconds. Continuing to next phase.")
         except Exception as e:
             logging_training.error(f"Error testing model: {e}")
             logging_training.error(traceback.format_exc())

@@ -345,7 +345,37 @@ class Propagator:
         round_number = -1 if strategy_id == "initialization" else current_round
         parameters = serialized_model
         message = self.cm.create_message("model", "", round_number, parameters, weight)
+
+        # Dual model (selective transmission Psi_tx): an active DecoyNode sends theta_bait to neighbors
+        # still in TESTING and its own clean model to neighbors already verified BENIGN.
+        rb = getattr(self.engine, "rb", None)
+        manager = getattr(rb, "manager", None)
+        bait_params = getattr(self.engine, "honeypot_bait_params", None)
+        bait_message = None
+        if (
+            strategy_id != "initialization"
+            and bait_params is not None
+            and manager is not None
+            and getattr(rb, "_is_honeypot_active", lambda: False)()
+        ):
+            bait_message = self.cm.create_message(
+                "model", "", round_number, self.trainer.serialize_model(bait_params), weight
+            )
+
         for neighbor_addr in eligible_neighbors:
+            # A node the honeypot has ordered to clean must not keep absorbing the bait: the bait
+            # raises its honey_map compliance, which the post-correction watch reads as the backdoor
+            # returning and re-triggers unlearning in a loop (HoneypotGuided-v5 CIFAR10 p=0.2:
+            # 30-32 bait sends to victim node 0 after conviction, 8-11 re-triggers).
+            send_bait = (
+                bait_message is not None
+                and neighbor_addr not in getattr(self.engine, "honeypot_no_bait", ())
+                and manager.should_send_backdoor(neighbor_addr)
+            )
+            if send_bait:
+                logging.info(f"[Honeypot] Sending BAIT model to TESTING neighbor {neighbor_addr}")
+                asyncio.create_task(self.cm.send_message(neighbor_addr, bait_message, "model"))
+                continue
             logging.info(
                 f"Sending model to {neighbor_addr} with round {await self.get_round()}: weight={weight} | size={sys.getsizeof(serialized_model) / (1024** 2) if serialized_model is not None else 0} MB"
             )

@@ -324,6 +324,10 @@ class UserData:
         nodes_finished (list): List of node identifiers that have finished processing.
         stop_all_scenarios_event (asyncio.Event): Event used to signal all scenarios should be halted.
         finish_scenario_event (asyncio.Event): Event used to signal a single scenario has finished.
+        worker_active (bool): Whether a run_scenarios worker is currently draining this user's queue.
+            Only one worker may exist per user, otherwise scenarios run concurrently and overwrite
+            each other's containers.
+        current_scenario (str | None): Name of the scenario the worker is currently running.
     """
 
     def __init__(self):
@@ -334,6 +338,8 @@ class UserData:
         self.nodes_finished = []
         self.stop_all_scenarios_event = asyncio.Event()
         self.finish_scenario_event = asyncio.Event()
+        self.worker_active = False
+        self.current_scenario = None
 
 
 user_data_store = {}
@@ -1683,8 +1689,15 @@ async def nebula_dashboard_monitor(scenario_name: str, request: Request, session
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
 
 
+# Last time any node of a scenario reported progress (node/update), used by run_scenarios to detect a
+# scenario that will never finish because a node hung.
+scenario_last_progress: dict = {}
+STALLED_SCENARIO_TIMEOUT = 1200  # seconds without any node update
+
+
 @app.post("/platform/dashboard/{scenario_name}/node/update")
 async def nebula_update_node(scenario_name: str, request: Request):
+    scenario_last_progress[scenario_name] = time.time()
     """
     Process a node update request for a scenario and broadcast the updated node information.
 
@@ -1830,12 +1843,15 @@ async def nebula_stop_scenario(
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
         if stop_all:
             user_data.stop_all_scenarios_event.set()
+            user_data.scenarios_list.clear()
             user_data.scenarios_list_length = 0
             user_data.scenarios_finished = 0
             await stop_scenario_by_name(scenario_name, user)
         else:
-            user_data.finish_scenario_event.set()
-            user_data.scenarios_list_length -= 1
+            # Only advance the queue if the scenario being stopped is the one actually running;
+            # stopping an old/stale entry must not release the next queued scenario early.
+            if scenario_name == user_data.current_scenario:
+                user_data.finish_scenario_event.set()
             await stop_scenario_by_name(scenario_name, user)
         return RedirectResponse(url="/platform/dashboard")
     else:
@@ -1897,14 +1913,14 @@ async def nebula_relaunch_scenario(
         with open(scenario_path) as scenario_file:
             scenario = json.load(scenario_file)
 
-        user_data.scenarios_list_length = user_data.scenarios_list_length + 1
-
-        if user_data.scenarios_list_length == 1:
+        if not user_data.worker_active:
             user_data.scenarios_finished = 0
-            user_data.scenarios_list.clear()
-            user_data.scenarios_list.append(scenario)
+            user_data.scenarios_list_length = 1
+            user_data.scenarios_list = [scenario]
             background_tasks.add_task(run_scenarios, session["role"], session["user"])
         else:
+            # A worker is already draining the queue: only append, never clear the list it is using
+            user_data.scenarios_list_length += 1
             user_data.scenarios_list.append(scenario)
 
         return RedirectResponse(url="/platform/dashboard", status_code=303)
@@ -2228,8 +2244,19 @@ async def run_scenario(scenario_data: dict, role: str, user: str) -> None:
     # Reserve CPU/GPU based on availability and role
     scenario_data = await assign_available_gpu(scenario_data, role)
 
-    # Launch on the controller
-    scenario_name = await deploy_scenario(scenario_data, role, user)
+    # Launch on the controller. It answers 409 while a previous scenario of this user still has
+    # running containers (e.g. after a frontend restart lost the in-memory queue); wait for it.
+    while True:
+        try:
+            scenario_name = await deploy_scenario(scenario_data, role, user)
+            break
+        except HTTPException as e:
+            if e.status_code != status.HTTP_409_CONFLICT or user_data.stop_all_scenarios_event.is_set():
+                raise
+            logging.info(
+                f"[{scenario_data.get('scenario_title', 'Unnamed')}] previous scenario still running; retrying in 30 s…"
+            )
+            await asyncio.sleep(30)
 
     # Register for synchronization
     user_data.nodes_registration[scenario_name] = {
@@ -2237,6 +2264,7 @@ async def run_scenario(scenario_data: dict, role: str, user: str) -> None:
         "nodes": set(),
         "condition": asyncio.Condition(),
     }
+    return scenario_name
 
 
 # Deploy the list of scenarios
@@ -2252,16 +2280,37 @@ async def run_scenarios(role, user):
     Returns:
         None
     """
+    user_data = user_data_store[user]
+    # A single worker per user: deploy/relaunch only append to the queue and start a worker if
+    # none is active. Checking and setting the flag has no await in between, so it is atomic.
+    if user_data.worker_active:
+        return
+    user_data.worker_active = True
     try:
-        user_data = user_data_store[user]
-
-        for scenario_data in user_data.scenarios_list:
+        while user_data.scenarios_list:
+            scenario_data = user_data.scenarios_list.pop(0)
             user_data.finish_scenario_event.clear()
             logging.info(f"Running scenario {scenario_data['scenario_title']}")
-            await run_scenario(scenario_data, role, user)
-            # Waits till the scenario is completed
+            user_data.current_scenario = await run_scenario(scenario_data, role, user)
+            scenario_last_progress[user_data.current_scenario] = time.time()
+            # Waits till the scenario is completed. Watchdog: a scenario only ends when EVERY node
+            # reports node/done, so one hung node blocks the whole queue forever (observed 2026-10-17:
+            # node 6 hung at round 0, the other 9 finished, the queue sat idle for 2.5 days). If no
+            # node reports any progress for STALLED_SCENARIO_TIMEOUT, stop it and move on.
             while not user_data.finish_scenario_event.is_set() and not user_data.stop_all_scenarios_event.is_set():
                 await asyncio.sleep(1)
+                last = scenario_last_progress.get(user_data.current_scenario, time.time())
+                if time.time() - last > STALLED_SCENARIO_TIMEOUT:
+                    logging.warning(
+                        f"Scenario {user_data.current_scenario} stalled: no node progress for "
+                        f"{STALLED_SCENARIO_TIMEOUT}s; stopping it and continuing with the queue."
+                    )
+                    try:
+                        await stop_scenario_by_name(user_data.current_scenario, user)
+                    except Exception as e:
+                        logging.error(f"Could not stop stalled scenario {user_data.current_scenario}: {e}")
+                    break
+            user_data.current_scenario = None
 
             # Wait until theres enough resources to launch the next scenario
             while not await check_enough_resources():
@@ -2269,11 +2318,13 @@ async def run_scenarios(role, user):
 
             if user_data.stop_all_scenarios_event.is_set():
                 user_data.stop_all_scenarios_event.clear()
-                user_data.scenarios_list_length = 0
+                user_data.scenarios_list.clear()
                 return
             user_data.scenarios_finished += 1
             await asyncio.sleep(5)
     finally:
+        user_data.worker_active = False
+        user_data.current_scenario = None
         user_data.scenarios_list_length = 0
 
 
@@ -2312,10 +2363,10 @@ async def nebula_dashboard_deployment_run(
     data = await request.json()
     user_data = user_data_store[session["user"]]
 
-    if user_data.scenarios_list_length < 1:
+    if not user_data.worker_active:
         user_data.scenarios_finished = 0
         user_data.scenarios_list_length = len(data)
-        user_data.scenarios_list = data
+        user_data.scenarios_list = list(data)
         background_tasks.add_task(run_scenarios, session["role"], session["user"])
     else:
         user_data.scenarios_list_length += len(data)

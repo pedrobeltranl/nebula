@@ -215,14 +215,30 @@ class NonTargetedSamplePoisoningStrategy(DataPoisoningStrategy):
 class TargetedSamplePoisoningStrategy(DataPoisoningStrategy):
     """Implementation of targeted poisoning strategy using X pattern."""
 
-    def __init__(self, target_label: int):
+    BLEND_ALPHA = 0.2  # opacity of the "blend" trigger (Chen et al. 2017 use 0.1-0.2)
+
+    def __init__(self, target_label: int, trigger_type: str = "x"):
         """
         Initialize targeted poisoning strategy.
 
         Args:
             target_label: The label to target for poisoning
+            trigger_type: "x" (10x10 X, top-left; default), "square" (4x4 solid patch, bottom-right) or
+                "blend" (fixed random pattern blended over the whole image)
         """
         self.target_label = target_label
+        self.trigger_type = (trigger_type or "x").lower()
+        if self.trigger_type not in ("x", "square", "blend"):
+            raise ValueError(f"Unknown trigger_type {trigger_type!r}")
+
+    @staticmethod
+    def _blend_pattern(shape, pattern_value):
+        """Fixed (seeded) uniform-noise pattern of shape (C, H, W), identical for every node and evaluation."""
+        g = torch.Generator().manual_seed(12345)
+        return torch.rand(tuple(shape), generator=g) * pattern_value
+
+    def apply_trigger(self, img: torch.Tensor | Image.Image) -> torch.Tensor:
+        return self.add_x_to_image(img)
 
     def add_x_to_image(self, img: torch.Tensor | Image.Image) -> torch.Tensor:
         """
@@ -272,13 +288,20 @@ class TargetedSamplePoisoningStrategy(DataPoisoningStrategy):
         is_normalized = img.max() <= 1.0
         pattern_value = 1.0 if is_normalized else 255.0
 
-        # Create X pattern
-        for i in range(0, 10):
-            for j in range(0, 10):
-                if i + j == 9 or i == j:
-                    if len(img.shape) >= 3:
-                        # Assuming CHW now: last two are H, W
-                        img[..., i, j] = pattern_value
+        if self.trigger_type == "square":
+            img[..., -4:, -4:] = pattern_value
+        elif self.trigger_type == "blend":
+            pat = self._blend_pattern(img.shape[-3:], pattern_value)
+            img = (img.float() * (1 - self.BLEND_ALPHA) + pat * self.BLEND_ALPHA).to(img.dtype)
+        else:
+            # Create X pattern
+            for i in range(0, 10):
+                for j in range(0, 10):
+                    if i + j == 9 or i == j:
+                        # Last two dims are H, W (CHW, or HW for grayscale datasets stored without a
+                        # channel dim: the former ">= 3" check silently skipped MNIST/FMNIST/EMNIST)
+                        if len(img.shape) >= 2:
+                            img[..., i, j] = pattern_value
 
         # Restore batch dimension if it was present
         if batch_size > 1:
@@ -372,7 +395,7 @@ class SamplePoisoningAttack(DatasetAttack):
         # Create the appropriate strategy based on whether the attack is targeted
         if attack_params.get("targeted", False):
             target_label = int(attack_params.get("target_label") or attack_params.get("targetLabel", 4))
-            self.strategy = TargetedSamplePoisoningStrategy(target_label)
+            self.strategy = TargetedSamplePoisoningStrategy(target_label, attack_params.get("trigger_type", "x"))
         else:
             noise_type = (attack_params.get("noise_type") or attack_params.get("noiseType", "Gaussian")).lower()
             self.strategy = NonTargetedSamplePoisoningStrategy(noise_type)

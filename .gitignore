@@ -158,3 +158,16 @@ data/
 data-analysis/
 network-analysis/
 docker-compose.yml
+
+# Experiment data and paper material (keep only NEBULA code in the repository)
+experiments/
+paper/
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.jsonl
+*.csv
+*.zip
+*.pptx
+!nebula/addons/trustworthiness/benchmarks/*.csv

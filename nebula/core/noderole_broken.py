@@ -213,7 +213,24 @@ class MaliciousRoleBehavior(RoleBehavior):
     def get_role_name(self, effective=False):
         return self._fake_role_behavior.get_role_name() if effective else self._role.value
 
+    def _adaptive_mode(self):
+        params = self._config.participant.get("adversarial_args", {}).get("attack_params", {}) or {}
+        return params.get("adaptive")
+
+    def _freeze_dense_layers(self):
+        """Adaptive attacker aware of the v12 head reset: keep the classifier (dense layers) frozen, so the
+        poisoned data can only be fitted by the convolutional feature extractor (trigger -> target-class
+        features), which a classifier re-initialisation does not remove."""
+        import torch
+        model = self._engine.trainer.model
+        for m in model.modules():
+            if isinstance(m, torch.nn.Linear):
+                for p in m.parameters():
+                    p.requires_grad_(False)
+
     async def extended_learning_cycle(self):
+        if self._adaptive_mode() == "frozen_head":
+            self._freeze_dense_layers()
         # 1. Ataque
         if self.attack:
             try: await self.attack.attack()
@@ -555,6 +572,33 @@ def factory_role_behavior(role: str, engine: Engine, config: Config) -> RoleBeha
 
         except Exception as e:
             logging.warning(f"Error checking honeypot config: {e}")
+
+        # honeypot.count > 1: the controller always assigns exactly one honeypot (and disables auto_select), so the
+        # count - 1 extra honeypots are chosen here, deterministically and identically on every node, from the
+        # participant configs: the controller's honeypot and the malicious nodes are excluded.
+        try:
+            honeypot_args = config.participant.get("defense_args", {}).get("honeypot", {}) or {}
+            count = int(honeypot_args.get("count", 1) or 1)
+            if (role == "aggregator" and actual_role != "malicious" and honeypot_args.get("enabled", False)
+                    and count > 1 and not getattr(engine, "has_served_as_honeypot", False)
+                    and int(getattr(engine, "round", 0) or 0) <= 0):
+                import glob, os
+                config_dir = config.participant.get("tracking_args", {}).get("config_dir")
+                candidates, assigned = [], 0
+                for path in sorted(glob.glob(os.path.join(config_dir, "participant_*.json"))):
+                    with open(path) as fh:
+                        dev = json.load(fh).get("device_args", {})
+                    if dev.get("role") == "honeypot":
+                        assigned += 1
+                    elif not dev.get("malicious") and dev.get("role") != "malicious":
+                        candidates.append(int(dev.get("idx")))
+                rng = random.Random(int(float(honeypot_args.get("seed", 0.5)) * 10000) + 1)
+                extra = rng.sample(sorted(candidates), max(0, min(count - assigned, len(candidates))))
+                if int(config.participant.get("device_args", {}).get("idx")) in extra:
+                    logging.info(f"🕵️ [Honeypot Selection] Extra honeypot (count={count}, extras={sorted(extra)}).")
+                    role = "honeypot"
+        except Exception as e:
+            logging.warning(f"Error selecting extra honeypots: {e}")
     # ------------------------------------------
 
     role_behaviors = {
@@ -599,9 +643,19 @@ def change_role_behavior(old_role: RoleBehavior, new_role: Role, *parameters) ->
 """
 
 class HoneypotRoleBehavior(AggregatorRoleBehavior):
+    HEAD_RESET_DELAY_ROUNDS = 2  # v12: rounds between conviction and the network-wide synchronized head reset
+    FALSE_ALARM_ROUND = 30  # "false_alarm" test: round at which an honest neighbour is wrongly convicted
+    RESUME_GRACE_ROUNDS = 5  # after a conviction, rounds left for the coordinated reset to act before looking again
+    RESUME_STREAK = 2  # consecutive rounds of residual attack evidence that make the honeypot resume its search
+    FULL_RESET_DEGREE = 0.4  # attacker connected to >= 40% of the other nodes -> full coordinated reset
+    LATE_START_ROUND = 25  # "late_start" scenario: round at which the honeypot starts baiting and analysing
+    PENDING_HOLD_MAX_ROUNDS = 6  # max consecutive rounds holding position for a direct candidate that is never convicted
+
     def __init__(self, engine: Engine, config: Config):
         super().__init__(engine, config)
         self._role = factory_node_role("honeypot")
+        self._activated_round = int(engine.round or 0)  # "false_alarm": only a holder from before the alarm round fires
+        self._pending_hold_streak = 0
 
         seed = 0.5
         if hasattr(config, "participant") and "device_args" in config.participant:
@@ -743,12 +797,69 @@ class HoneypotRoleBehavior(AggregatorRoleBehavior):
     def _is_honeypot_active(self):
         return self._defense_active and self.get_role() == Role.HONEYPOT
 
+    def _train_bait_model(self, epoch_fraction: float = 0.25) -> dict:
+        """
+        Derive theta_bait from the freshly trained theta_clean: fine-tune its weights on the trap dataset
+        (local data wrapped with the current honey_map and the trigger), then restore theta_clean in the
+        trainer. Must be called with the training lock held.
+
+        The fine-tune is bounded so the DecoyNode stays in sync with its neighbors: at most
+        `epoch_fraction` of an epoch and never longer than half of `aggregation_timeout`, which is how
+        long neighbors wait for a late model before aggregating without it. Starting from the trained
+        clean model, only the trigger -> decoy-label association has to be learned, not the whole task.
+
+        A plain Adam optimizer is used instead of the model's configure_optimizers(), which some models
+        use to overwrite the trainer's optimizer reference.
+        """
+        import time
+        import torch
+        from torch.utils.data import DataLoader
+        from nebula.addons.honeypot.dataset import HoneyDataset
+
+        trainer = self._engine.trainer
+        model = trainer.model
+        clean_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        try:
+            # train_dataloader() raises after a fit (teardown clears data_train); rebuild the split instead
+            loader = DataLoader(
+                HoneyDataset(self._engine._local_train_set(), self.manager.current_map),
+                batch_size=trainer.datamodule.batch_size,
+                shuffle=True,
+            )
+            lr = (getattr(model, "config", None) or {}).get("lr") or getattr(model, "learning_rate", 1e-3)
+            optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+            criterion = getattr(model, "criterion", None) or torch.nn.CrossEntropyLoss()
+            device = next(model.parameters()).device
+            max_batches = max(1, int(len(loader) * epoch_fraction))
+            timeout = self._engine.config.participant.get("aggregator_args", {}).get("aggregation_timeout", 40)
+            deadline = time.monotonic() + timeout / 2
+            model.train()
+            n_batches = 0
+            for x, y in loader:
+                x, y = x.to(device), y.to(device)
+                optimizer.zero_grad()
+                criterion(model(x), y).backward()
+                optimizer.step()
+                n_batches += 1
+                if n_batches >= max_batches or time.monotonic() >= deadline:
+                    break
+            logging.info(f"[Honeypot] Bait fine-tune: {n_batches}/{len(loader)} batches")
+            return {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        finally:
+            model.load_state_dict(clean_state)
+
     async def extended_learning_cycle(self):
         if not self._is_honeypot_active():
             logging.info("[Honeypot] Inactive behavior detected before cycle start. Skipping stale cycle.")
             return
+        if "late_start" in self._engine._strategy_flags() and int(self._engine.round or 0) < self.LATE_START_ROUND:
+            # Late-detection scenario: the honeypot behaves as a plain aggregator (no bait, no analysis) until
+            # LATE_START_ROUND, so the backdoor is already established network-wide when detection begins.
+            await AggregatorRoleBehavior.extended_learning_cycle(self)
+            return
         self._ensure_current_in_path()
         self.manager.update_current_node(self._engine.addr)
+        await self._maybe_false_alarm()
 
         # --- FIX: Mimic Benign Aggregator Behavior FIRST ---
         # The Honeypot must train (or fake it) and PROPAGATE its model so neighbors don't deadlock.
@@ -759,50 +870,27 @@ class HoneypotRoleBehavior(AggregatorRoleBehavior):
         else:
              logging.info("[Honeypot] ⚠️ Threat confirmed. Continuing BAIT injection.")
 
-        # 1. Train with BAIT (Dataset Injection)
-        await self._engine.trainning_in_progress_lock.acquire_async()
-        _original_loader_method = None
-        trainer_wrapper = self._engine.trainer
-
+        # 0b. Evaluate the DecoyNode's aggregated clean model, exactly like AggregatorRoleBehavior does at
+        #     the start of its cycle; without this the DecoyNode never produced test metrics (no F1).
         try:
-            # --- INJECTION ---
-            from nebula.addons.honeypot.dataset import HoneyDataset
-            from torch.utils.data import DataLoader
+            await self._engine.trainer.test()
+        except Exception as e:
+            logging.error(f"[Honeypot] Error during testing: {e}")
 
-            if trainer_wrapper and trainer_wrapper.datamodule:
-                original_dm = trainer_wrapper.datamodule
-
-                # Check for existing loader method
-                if hasattr(original_dm, 'train_dataloader'):
-                    _original_loader_method = original_dm.train_dataloader
-
-                    # Create the hook
-                    def baited_loader_factory():
-                        base_loader = _original_loader_method()
-                        honey_ds = HoneyDataset(base_loader.dataset, self.manager.current_map)
-                        return DataLoader(
-                            honey_ds,
-                            batch_size=base_loader.batch_size,
-                            shuffle=True,
-                            num_workers=getattr(base_loader, 'num_workers', 0)
-                        )
-
-                    # Apply hook
-                    original_dm.train_dataloader = baited_loader_factory
-                    logging.info("[Honeypot] 🎣 BAIT INJECTED into training data.")
-
+        # 1. Dual model (design Eq. dualmodel). The trainer's own model is theta_clean: trained on benign
+        #    data only, aggregated, evaluated (DecoyNode F1) and sent to neighbors already verified BENIGN.
+        #    theta_bait is a copy of it fine-tuned on the trap dataset, sent only to TESTING neighbors and
+        #    never aggregated locally, so the bait no longer contaminates the DecoyNode's own model.
+        await self._engine.trainning_in_progress_lock.acquire_async()
+        try:
             await self._engine.trainer.train()
-
+            self._engine.honeypot_bait_params = self._train_bait_model()
+            logging.info("[Honeypot] 🎣 Clean model trained and BAIT model derived from it.")
         except Exception as e:
             logging.error(f"[Honeypot] Error during training: {e}")
             import traceback
             logging.error(traceback.format_exc())
-
         finally:
-            # --- RESTORE ---
-            if _original_loader_method and trainer_wrapper and trainer_wrapper.datamodule:
-                 trainer_wrapper.datamodule.train_dataloader = _original_loader_method
-
             # Always release the lock to prevent deadlocks
             try:
                 await self._engine.trainning_in_progress_lock.release_async()
@@ -863,8 +951,12 @@ class HoneypotRoleBehavior(AggregatorRoleBehavior):
 
 
         current_round = getattr(self._engine, 'round', 0)
+        # Attackers already convicted and contained are not re-analyzed. Re-detecting them every round
+        # used to `break` this loop, so neighbors iterated after them were never analyzed again and stayed
+        # in TESTING, receiving the bait forever.
+        already_contained = self._known_convicted()
         for node_id, update_tuple in updates_storage.items():
-            if node_id == self._engine.addr:
+            if node_id == self._engine.addr or node_id in already_contained:
                 continue
 
             if not update_tuple or len(update_tuple) < 1:
@@ -1070,7 +1162,7 @@ class HoneypotRoleBehavior(AggregatorRoleBehavior):
              # Fix: Access neighbors via Communication Manager (cm)
              neighbors = list(self._engine.cm.connections.keys()) if hasattr(self._engine, "cm") and hasattr(self._engine.cm, "connections") else []
              for node_id in neighbors:
-                 if node_id == self._engine.addr: continue
+                 if node_id == self._engine.addr or node_id in already_contained: continue
 
                  if not self._engine._reputation.is_active_reporter(node_id):
                       tracker_state = {}
@@ -1102,6 +1194,17 @@ class HoneypotRoleBehavior(AggregatorRoleBehavior):
             self.consecutive_clean_rounds = 0  # Reset counter if threat detected
             attacker_id = first_detected_attacker or next(iter(detected_attackers))
             await self._execute_containment_protocol(attacker_id)
+
+        elif self.threat_confirmed_locally and self._should_resume_search(threat_detected_this_round, already_contained):
+            # The convicted attacker is contained and the network was reset, yet the attack is still visible:
+            # there is another source. Resume the search (observed with two attackers: the honeypot held
+            # position after the first conviction and the second attacker re-poisoned the network, ASR 3% -> 46%).
+            self.threat_confirmed_locally = False
+            self._allow_pivot_for_indirect_threats = True
+            logging.critical(
+                f"[Honeypot] 🔎 Residual attack {self.RESUME_STREAK} rounds after containing {sorted(already_contained)}: "
+                "another source is active. Resuming the search."
+            )
 
         elif self.threat_confirmed_locally:
             # CRITICAL: threat_confirmed_locally means we found a SILENT node that is POSITIVE in honeymap
@@ -1144,13 +1247,19 @@ class HoneypotRoleBehavior(AggregatorRoleBehavior):
                     f"{nav_suspect}. Allowing pivot to approach the real attacker."
                 )
                 self._allow_pivot_for_indirect_threats = True
-            elif self._has_pending_direct_attacker_candidate():
+            elif self._has_pending_direct_attacker_candidate() and self._pending_hold_streak < self.PENDING_HOLD_MAX_ROUNDS:
+                self._pending_hold_streak += 1
                 logging.info(
                     "[Honeypot] ⚠️ Threat detected via victims/echoes, but a direct baseline attacker "
                     "candidate is still under active investigation. Holding position."
                 )
                 self._allow_pivot_for_indirect_threats = False
             else:
+                if self._pending_hold_streak >= self.PENDING_HOLD_MAX_ROUNDS:
+                    # A candidate that stays "pending" this long is a victim/relay, not the source (20-node
+                    # pilot: the honeypot held position 92 rounds next to a victim and never convicted).
+                    logging.info(f"[Honeypot] ⏱️ Candidate held {self._pending_hold_streak} rounds without conviction; resuming the search.")
+                self._pending_hold_streak = 0
                 logging.info(f"[Honeypot] ⚠️ Threat detected via victims/echoes but source not found. Allowing pivot search...")
                 self._allow_pivot_for_indirect_threats = True
 
@@ -1165,6 +1274,37 @@ class HoneypotRoleBehavior(AggregatorRoleBehavior):
         # Detectar y reaccionar al pivotaje del atacante
         if self.threat_confirmed_locally and self._attacker_pivoting_enabled:
             asyncio.create_task(self._detect_and_react_to_attacker_pivot())
+
+    def _known_convicted(self):
+        """Attackers already convicted anywhere in the network (by this holder, or announced to this node by a
+        KILL ORDER / unlearning hint): never investigated or convicted again, also after the role pivots."""
+        known = set(getattr(self, "_containment_started_for", set()))
+        known |= set(getattr(self._engine, "_unlearning_done_for", set()) or ())
+        known |= set(getattr(self._engine, "_all_convicted_attackers", set()) or ())
+        if getattr(self._engine, "_convicted_attacker", None):
+            known.add(self._engine._convicted_attacker)
+        return known
+
+    def _should_resume_search(self, threat_detected_this_round, already_contained):
+        """Multi-attacker support: after the grace period that follows a conviction, residual attack evidence
+        (a non-contained neighbour with the poison signature, or reputation pointing at another silent suspect)
+        sustained for RESUME_STREAK rounds means another attacker is active."""
+        if "no_resume" in self._engine._strategy_flags() or not getattr(self, "_containment_started_for", None):
+            return False
+        start = getattr(self, "_containment_round", None)
+        if start is None or int(self._engine.round or 0) < start + self.RESUME_GRACE_ROUNDS:
+            return False
+        evidence = bool(threat_detected_this_round)
+        if not evidence:
+            try:
+                nav = self.manager.reputation_navigation_suspect(
+                    getattr(self._engine, "_reputation", None), my_id=self._engine.addr,
+                    topology=self._engine.cm.get_global_topology())
+            except Exception:
+                nav = None
+            evidence = nav is not None and nav not in already_contained and str(nav) != str(self._engine.addr)
+        self._residual_streak = getattr(self, "_residual_streak", 0) + 1 if evidence else 0
+        return self._residual_streak >= self.RESUME_STREAK
 
     def _has_pending_direct_attacker_candidate(self) -> bool:
         """
@@ -1195,6 +1335,34 @@ class HoneypotRoleBehavior(AggregatorRoleBehavior):
                 return True
         return False
 
+    async def _maybe_false_alarm(self):
+        """Cost-of-a-false-positive experiment ("false_alarm" modifier, run without attack): at
+        FALSE_ALARM_ROUND the honeypot convicts an honest neighbour and the configured recovery runs."""
+        if "false_alarm" not in self._engine._strategy_flags() or getattr(self, "_false_alarm_done", False):
+            return
+        # Only the honeypot active at the alarm round fires: without an attacker the role keeps pivoting
+        # and every new holder would otherwise convict someone again (15 convictions observed).
+        # Exactly one alarm: only at FALSE_ALARM_ROUND and only by a honeypot that already held the role before
+        # it (without an attacker the role keeps pivoting; in the re-run the role moved within round 30 and the
+        # new holder, the falsely accused node itself, raised a second alarm).
+        # Fires at the first round in [FALSE_ALARM_ROUND, FALSE_ALARM_ROUND + 10] held by a honeypot that had the role
+        # since an earlier round (with the exact-round rule the alarm never fired in 2 of 3 HPv12 runs because the role
+        # moved precisely at round 30); later holders are stopped by the guard below once the alarm has propagated.
+        rnd = int(self._engine.round or 0)
+        if not self.FALSE_ALARM_ROUND <= rnd <= self.FALSE_ALARM_ROUND + 10 or self._activated_round >= rnd:
+            return
+        # A node that already took part in a (false) conviction, as convictor, cleaner or accused, does not
+        # raise another one: in the r1 re-run the accused node received the role and accused someone else.
+        if getattr(self._engine, "_convicted_attacker", None) or getattr(self._engine, "_named_as_attacker", False):
+            return
+        self._false_alarm_done = True
+        neighbors = sorted(await self._engine.cm.get_addrs_current_connections(only_direct=True, myself=False))
+        if not neighbors:
+            return
+        victim = neighbors[0]
+        logging.critical(f"[Honeypot] 🧪 FALSE-ALARM TEST: convicting honest neighbour {victim} at round {self._engine.round}.")
+        asyncio.create_task(self._execute_containment_protocol(victim))
+
     async def _execute_containment_protocol(self, attacker_id):
         """
         Envía la orden 'BLOCK_NEIGHBOR' a los nodos VECINOS del atacante.
@@ -1214,9 +1382,28 @@ class HoneypotRoleBehavior(AggregatorRoleBehavior):
         if attacker_id in self._containment_started_for:
             logging.debug(f"[Honeypot] Containment already initiated for {attacker_id}; skipping re-run.")
             return
+        if attacker_id in self._known_convicted():
+            # Already convicted elsewhere (announced by a KILL ORDER / hint): every detection path, including the
+            # DFS one, must not trigger a second containment and reset (observed with two attackers).
+            logging.info(f"[Honeypot] {attacker_id} was already convicted in the network; skipping re-containment.")
+            self._containment_started_for.add(attacker_id)
+            return
         self._containment_started_for.add(attacker_id)
+        self._containment_round = int(self._engine.round or 0)
+        self._residual_streak = 0
 
         logging.info(f"[Honeypot] 🛡️ INITIATING CONTAINMENT against {attacker_id}")
+
+        # Block the attacker locally as well: the KILL ORDER below skips this node itself, so without
+        # this the DecoyNode keeps aggregating the convicted attacker and propagates its poison.
+        try:
+            reputation = getattr(self._engine, "_reputation", None)
+            if reputation is not None and hasattr(reputation, "force_block"):
+                reputation.force_block(attacker_id)
+            else:
+                self._engine.blacklist.add(attacker_id)
+        except Exception as e:
+            logging.warning(f"[Honeypot] Could not block {attacker_id} locally: {e}")
 
         # 1. Obtener la topología GLOBAL para saber quiénes son los vecinos del atacante
         topology = self._engine.cm.get_global_topology()
@@ -1284,8 +1471,51 @@ class HoneypotRoleBehavior(AggregatorRoleBehavior):
         except Exception as e:
             logging.warning(f"[Honeypot] Could not read honey_map/patch_size/verified_round/dominant_target/rounds_tested for block_neighbor payload: {e}")
 
+        # v11 "trigger_inv": reconstruct the attacker's real trigger from the attacker's own model (the
+        # honeypot kept receiving it while auditing) and ship it with the KILL ORDER.
+        trigger_payload = None
+        if "trigger_inv" in self._engine._strategy_flags() and dominant_target is not None:
+            att = self._engine._last_neighbor_models.get(attacker_id)
+            if att is not None:
+                try:
+                    from nebula.core import unlearning_v11 as v11
+                    trig = await asyncio.to_thread(v11.invert_trigger, self._engine, att[0], int(dominant_target))
+                    if trig:
+                        self._engine._recovered_trigger = trig
+                        trigger_payload = v11.trigger_to_payload(trig)
+                        logging.warning(
+                            f"[Unlearn-v11] 🔍 Trigger inverted from the attacker's model: target {trig['target']}, "
+                            f"ASR {trig['asr']:.2%} (attacker clean target rate {trig['clean_target_rate']:.2%}), "
+                            f"mask L1 {trig['mask_l1']:.4f}."
+                        )
+                except Exception as e:
+                    logging.warning(f"[Unlearn-v11] Trigger inversion failed: {e}")
+            else:
+                logging.warning("[Unlearn-v11] No attacker model held by the honeypot; cannot invert the trigger.")
+
+        # v12 "head_reset": one shared seed so that every node re-initialises its classifier identically.
+        head_reset_seed = head_reset_round = None
+        if "head_reset" in self._engine._strategy_flags():
+            head_reset_seed = (abs(hash(attacker_id)) + int(self._engine.round or 0)) % (2**31)
+            self._engine._head_reset_seed = head_reset_seed
+            # Agreed reset round: the hint flood reaches the whole network well within two rounds.
+            head_reset_round = int(self._engine.round or 0) + self.HEAD_RESET_DELAY_ROUNDS
+            self._engine._head_reset_round = head_reset_round
+            # Reset depth from the attacker's degree in the known topology: a densely connected attacker leaves the
+            # trigger in every layer of every node, so the whole model is re-initialised (with the same shared seed).
+            n_nodes = int(self._config.participant.get("scenario_args", {}).get("n_nodes") or 0)
+            degree = len(set(targets) - {attacker_id})
+            frac = degree / max(1, n_nodes - 1) if n_nodes else 0.0
+            self._engine._head_reset_depth = "full" if frac >= self.FULL_RESET_DEGREE else "deep"
+            logging.warning(f"[Unlearn-v12] Attacker degree {degree}/{max(1, n_nodes - 1)} ({frac:.2f}) -> "
+                            f"{self._engine._head_reset_depth} reset.")
+
         block_payload = {
             "type": "block_neighbor",
+            "head_reset_seed": head_reset_seed,
+            "head_reset_round": head_reset_round,
+            "head_reset_depth": getattr(self._engine, "_head_reset_depth", "deep"),
+            "trigger": trigger_payload,
             "attacker_id": attacker_id,
             "honey_map": honey_map,
             "patch_size": patch_size,
@@ -1293,8 +1523,34 @@ class HoneypotRoleBehavior(AggregatorRoleBehavior):
             "local_streak_required": local_streak_required,
             "dominant_target": dominant_target,
             "contamination_rounds": contamination_rounds,
+            # Nodes being cleaned (victims + this honeypot): excluded from each other's reseed.
+            "cleanup_set": sorted((set(targets) - {attacker_id}) | {self._engine.addr}),
         }
         content = json.dumps(block_payload, sort_keys=True)
+        self._engine._cleanup_set = set(block_payload["cleanup_set"])
+        self._engine._convicted_attacker = attacker_id
+        self._engine.start_honeypot_audit(dominant_target, block_payload["cleanup_set"])
+
+        # The DecoyNode's own clean model also aggregated the attacker before conviction, but it never
+        # receives the KILL ORDER it sends, so run the configured recovery (unlearning) on it locally too.
+        # Scheduled as a task: it takes the training lock, which may be held by the caller's cycle.
+        if honey_map:
+            async def _local_recovery():
+                # Same propagation as the KILL ORDER receivers (honeypot-guided only), relayed first.
+                await self._engine._forward_unlearn_hint(
+                    attacker_id, honey_map, patch_size, verified_round,
+                    local_streak_required or 4, dominant_target, contamination_rounds,
+                    exclude={attacker_id} | set(targets),
+                )
+                await self._engine._maybe_run_unlearning(
+                    honey_map,
+                    patch_size,
+                    verified_round=verified_round,
+                    local_streak_required=local_streak_required or 4,
+                    dominant_target=dominant_target,
+                    contamination_rounds=contamination_rounds,
+                )
+            asyncio.create_task(_local_recovery())
 
         for neighbor in targets:
             if neighbor == self._engine.addr:
@@ -1303,13 +1559,17 @@ class HoneypotRoleBehavior(AggregatorRoleBehavior):
                 continue
 
             logging.warning(f"[Honeypot] 📤 Sending KILL ORDER to {neighbor}: 'Block {attacker_id}'")
+            # Under honeypot-guided recovery the victim is now being cleaned, not audited: stop
+            # sending it the bait model (see Engine.honeypot_no_bait / propagator._propagate).
+            if self._engine._get_sanitization_strategy() == "honeypot_guided" or "bait_stop" in self._engine._strategy_flags():
+                self._engine.honeypot_no_bait.add(neighbor)
 
             msg = self._engine.cm.create_message(
                 "control",
                 "block_neighbor",
                 log=content
             )
-            asyncio.create_task(self._engine.cm.send_message(neighbor, msg))
+            asyncio.create_task(self._deliver_kill_order(neighbor, msg, attacker_id))
 
         # 4. RECOVERY STRATEGY: block-then-reset vs block-then-continue.
         # Controlled by the honeypot's `global_reset` flag (default False = continue training).
@@ -1333,8 +1593,39 @@ class HoneypotRoleBehavior(AggregatorRoleBehavior):
         else:
             logging.info("[Honeypot] ♻️ Recovery mode = CONTINUE (global_reset disabled). Network keeps training post-block.")
 
+    async def _deliver_kill_order(self, neighbor, msg, attacker_id, wait_timeout=60.0, resends=3, resend_interval=15.0):
+        """Send a KILL ORDER once the link to `neighbor` exists, then re-send it a few times.
+
+        cm.send_message silently drops messages to addresses without an established connection.
+        In sparse topologies the attacker's victims are not the DecoyNode's neighbours, so the link
+        is opened by _execute_containment_protocol right before sending and is not ready yet
+        (observed CIFAR10 p=0.2: every order lost, victims aggregated the attacker for ~96 rounds).
+        Receivers deduplicate per attacker, so the re-sends only add delivery durability.
+        """
+        cm = self._engine.cm
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait_timeout
+        while neighbor not in cm.connections:
+            if loop.time() >= deadline:
+                logging.error(f"[Honeypot] ❌ KILL ORDER to {neighbor} not delivered: no connection after {wait_timeout:.0f}s")
+                return
+            await asyncio.sleep(0.5)
+        for attempt in range(1, resends + 1):
+            if neighbor in cm.connections:
+                await cm.send_message(neighbor, msg)
+                logging.info(f"[Honeypot] 📬 KILL ORDER delivered to {neighbor} (block {attacker_id}, attempt {attempt}/{resends})")
+            if attempt < resends:
+                await asyncio.sleep(resend_interval)
+
     def _global_reset_enabled(self) -> bool:
         """Read the honeypot's global_reset flag from config (default False = continue)."""
+        # An explicit sanitization_strategy overrides the legacy boolean (the dropdown sends
+        # global_reset=False together with sanitization_strategy="global_reset"); delegate to the
+        # engine so the honeypot and the rest of the nodes agree on the strategy.
+        try:
+            return self._engine._get_sanitization_strategy() == "global_reset"
+        except Exception as e:
+            logging.warning(f"[Honeypot] Could not resolve sanitization strategy: {e}. Falling back to flag.")
         try:
             part = self._engine.config.participant
             for key in ("honeypot_args",):
@@ -1434,7 +1725,12 @@ class HoneypotRoleBehavior(AggregatorRoleBehavior):
 
         logging.info(f"[HONEYPOT DFS] Analyzing {len(neighbors)} neighbors: {neighbors}")
 
+        known = self._known_convicted()
         for node_id in neighbors:
+            if node_id in known:
+                # Already convicted and contained: re-finding it kept the honeypot pinned after resuming the
+                # search (2-attacker reps r2-r3: 60 re-detections of the first attacker, second never reached).
+                continue
             if node_id in updates_storage and updates_storage[node_id]:
                 update_tuple = updates_storage[node_id]
                 if len(update_tuple) >= 1 and update_tuple[0] and hasattr(update_tuple[0], 'model'):
@@ -1453,6 +1749,8 @@ class HoneypotRoleBehavior(AggregatorRoleBehavior):
             my_neighbors=set(neighbors)  # Pasar los vecinos para verificar quién reporta
         )
 
+        if attacker_found and pivot_decision in known:
+            attacker_found = False
         if attacker_found:
             logging.critical(f"[HONEYPOT DFS] 🎯 ATTACKER FOUND: {pivot_decision}")
             self.threat_confirmed_locally = True
@@ -1673,7 +1971,7 @@ class HoneypotRoleBehavior(AggregatorRoleBehavior):
              # We do not retire. We keep the role and try again next time this method is called.
              return
 
-        # Never transfer the honeypot role to a confirmed attacker node
+        # Never transfer the honeypot role to a confirmed attacker node.
         nt = self.manager.neighbor_tracking.get(candidate, {})
         if nt.get("status") == "MALICIOUS" and not nt.get("carrier_suspect", False):
             logging.error(
@@ -1682,6 +1980,44 @@ class HoneypotRoleBehavior(AggregatorRoleBehavior):
             )
             self._engine.has_served_as_honeypot = False
             return
+
+        # Nor to a node that does not take part in the reputation protocol. The attack source is a
+        # reputation sink -- it never accuses anyone and is not an active reporter -- while honest relays
+        # report on their neighbours (e.g. node 6 in CIFAR10 p=0.2: accuses_others=8, active_reporter=True),
+        # the same behavioural asymmetry the conviction gate uses (manager._reputation_asymmetry), here
+        # without requiring accusations yet since the pivot happens before conviction. Observed with a
+        # selective backdoor (CIFAR10 p=0.2, 20% poisoning, conviction only at round 24-30): the honeypot
+        # pivoted INTO the attacker in 3/3 runs; it then ran the honeypot logic and, in one run, sent
+        # forged KILL ORDERs against an honest node and joined 3 honest nodes' aggregation for ~60 rounds.
+        try:
+            reputation = getattr(self._engine, "_reputation", None)
+            asym = self.manager._reputation_asymmetry(candidate, reputation)
+            # Only once the protocol is warm (some node already accusing someone): in the first rounds
+            # nobody has reported yet, and refusing then would stall legitimate early pivots (a stricter
+            # earlier guard did exactly that, 0/7 convictions on CIFAR10 p=0.2, 2026-10-06). A honeypot
+            # on a sparse graph only hears its own neighbours' reports, often a single node (node 7 heard
+            # only node 6 when it pivoted into the attacker, 2026-10-24), so one reporter is enough.
+            latest = getattr(reputation, "latest_accusations", {}) or {}
+            reporters = {r for reps in latest.values() for r in reps}
+            warm = len(reporters) >= 1
+            if warm and asym.get("accuses_others", 0) == 0 and not asym.get("is_active_reporter", False):
+                logging.error(
+                    f"[Honeypot] ⛔ Refusing pivot to {candidate}: it does not participate in the reputation "
+                    f"protocol (accuses_others=0, active_reporter=False, accused_by={asym.get('accused_by', 0)}), "
+                    "the behaviour of an attack source, not of an honest relay."
+                )
+                self._engine.has_served_as_honeypot = False
+                return
+        except Exception as e:
+            logging.warning(f"[Honeypot] Could not check reputation participation of pivot candidate {candidate}: {e}")
+
+        # NOTE (2026-10-06): a stricter guard was tried here (refusing pivot to any node with
+        # carrier_suspect or suspicious_count>=3) to stop the attacker from acquiring the honeypot
+        # role while held in TESTING/VICTIM CARRIER. Reverted: it also blocks legitimate pivot
+        # hops (e.g. node 1 on the CIFAR10 p=0.2 graph, an innocent relay with suspicious_count
+        # rising from ordinary gossip of the attack signature), which stalled the pivot chain
+        # entirely and broke conviction across the whole CIFAR10 p=0.2 batch (0/7 defended runs
+        # convicted). Detection/pivot logic is out of scope right now — the focus is unlearning.
 
         # Execute Transfer
         self._engine.has_served_as_honeypot = True

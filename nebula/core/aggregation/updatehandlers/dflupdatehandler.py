@@ -192,7 +192,7 @@ class DFLUpdateHandler(UpdateHandler):
             if source not in self._sources_received:
                 logging.info(f"Discard update | source: {source} not in expected updates for this Round")
 
-    async def get_round_updates(self, target_round: int = None):
+    async def get_round_updates(self, target_round: int = None, min_round: int = None, min_round_by_source: dict = None):
         """
         Retrieve the most recent valid updates for this round, filling gaps if needed.
 
@@ -225,6 +225,11 @@ class DFLUpdateHandler(UpdateHandler):
                     updt = source_historic[-1]
             else:
                 updt = source_historic[-1]  # Get last update received (default behavior)
+            threshold = min_round_by_source.get(sr, min_round) if min_round_by_source is not None else min_round
+            if threshold is not None and sr != self._addr and updt.round < threshold:
+                # v12: models trained before the sender's synchronized reset would re-inject the old layers.
+                logging.warning(f"Dropping pre-reset update from {sr} (round {updt.round} < {threshold}).")
+                continue
             if last_updt_received and last_updt_received == updt:
                 logging.warning(f"Missing update from source: {sr}. DROPPING node from aggregation to avoid Stale Model poisoning.")
                 # FIX: Do NOT use historic/stale updates. They degrade performance.

@@ -89,7 +89,30 @@ def print_banner():
     logging.info(f"\n{banner}\n")
 
 
+class _ResetThresholds(dict):
+    """dict of per-source thresholds with a default for sources not in it."""
+
+    def __init__(self, data, default):
+        super().__init__(data)
+        self.default = default
+
+    def get(self, key, fallback=None):
+        return super().get(key, self.default)
+
+
 class Engine:
+    @property
+    def _convicted_attacker(self):
+        return self.__dict__.get("_last_convicted_attacker")
+
+    @_convicted_attacker.setter
+    def _convicted_attacker(self, value):
+        # Every attacker ever convicted is remembered: with two attackers, overwriting the single slot made the
+        # first one "unknown" again and a later honeypot re-contained it (extra reset; 2-attacker r2).
+        self.__dict__["_last_convicted_attacker"] = value
+        if value:
+            self.__dict__.setdefault("_all_convicted_attackers", set()).add(value)
+
     def __init__(
         self,
         model,
@@ -230,6 +253,26 @@ class Engine:
         # it reappears (e.g. from continuing to aggregate with another still-contaminated
         # honest neighbor that hadn't been cleaned yet), and re-triggers cleanup if so,
         # rather than cleaning once at conviction time and never looking again.
+        # theta_bait of the dual model, set each round by the DecoyNode (HoneypotRoleBehavior) and sent
+        # only to neighbors still in TESTING; the trainer's own model is theta_clean.
+        self.honeypot_bait_params = None
+        # Nodes the honeypot has ordered to clean under honeypot-guided recovery; they must not keep
+        # receiving the bait model (see propagator._propagate and _execute_containment_protocol).
+        self.honeypot_no_bait = set()
+        # Pending honeypot-guided reseed (see _maybe_run_unlearning / _check_reseed_verification).
+        self._reseed_pending = None
+        self._cleanup_set = set()
+        self._last_neighbor_models = {}
+        self._recovered_trigger = None
+        self._head_reset_seed = None
+        self._head_reset_depth = "deep"  # "full" when the honeypot finds the attacker densely connected
+        self._head_reset_round = None  # round (from the KILL ORDER) at which every node resets, after aggregating
+        self._head_reset_scheduled = False
+        self._head_reset_applied_round = None
+        self._neighbor_reset_round = {}  # neighbour -> round at which it announced its own head reset
+        self._convicted_attacker = None
+        # Third-party unlearning audit run by the honeypot after a conviction (see _honeypot_audit_round).
+        self._audit = None
         self._unlearning_watch = None # dict: {honey_map, patch_size, dominant_target,
                                        #        verified_round, local_streak_required,
                                        #        rounds_remaining} or None if no active watch
@@ -471,8 +514,9 @@ class Engine:
         except Exception as e:
             logging.warning(f"[Engine] Could not write snapshot file: {e}")
 
-    def _maybe_save_checkpoint(self, checkpoint_interval: int = 10):
-        """Save a full weight checkpoint every `checkpoint_interval` rounds.
+    def _maybe_save_checkpoint(self, checkpoint_interval: int = 1):
+        """Save a full weight checkpoint every `checkpoint_interval` rounds (every round by default,
+        so ASR can be measured right before and right after the unlearning correction).
 
         Written to `<log_dir>/checkpoints/<name>_round<N>.pt`, so unlearning
         strategies that need a clean prior state to retrain or reconstruct
@@ -493,6 +537,393 @@ class Engine:
         except Exception as e:
             logging.warning(f"[Engine] Could not save checkpoint at round {self.round}: {e}")
 
+    COLLAPSE_TARGET_RATE = 0.50   # above: model collapsed toward the attacker's class -> reseed first
+    INHERITED_TARGET_RATE = 0.05  # above: partially inherited contamination -> unlearn directly
+
+    async def _target_class_rate(self, dominant_target, per_class: int = 32):
+        """Share of this node's own class-balanced clean samples (label != dominant_target, no trigger)
+        that its current model predicts as the attacker's target class. Measures how much of the
+        attack (a collapse toward dominant_target) this node has inherited. None if not measurable."""
+        if dominant_target is None:
+            return None
+        try:
+            import torch
+            base = self._local_train_set()
+            idx = [i for i in self._class_balanced_indices(base, per_class=per_class) if self._label_of(base, i) != dominant_target]
+            if not idx:
+                return None
+            loader = torch.utils.data.DataLoader(torch.utils.data.Subset(base, idx), batch_size=len(idx), shuffle=False)
+            x, _ = next(iter(loader))
+            model = self.trainer.model
+            device = next(model.parameters()).device
+            was_training = model.training
+            model.eval()
+            with torch.no_grad():
+                rate = (model(x.to(device)).argmax(dim=1) == int(dominant_target)).float().mean().item()
+            if was_training:
+                model.train()
+            return rate
+        except Exception as e:
+            logging.warning(f"[Engine] Could not measure target-class rate: {e}")
+            return None
+
+    def _label_of(self, dataset, i):
+        cache = getattr(self, "_label_index_cache", None)
+        if cache is not None and cache[0] is dataset:
+            for c, idxs in cache[1].items():
+                if i in idxs:
+                    return c
+        label = dataset[i][1]
+        return label.item() if hasattr(label, "item") else int(label)
+
+    async def _reseed_now(self):
+        """Replace this node's (collapsed) model with the sample-weighted average of the latest models
+        received from its clean neighbours: not the attacker, not blocked, not another node being
+        cleaned (cleanup_set, which includes the honeypot and its bait). Returns the neighbours used,
+        or [] if none is available (the caller then falls back to the aggregation-time reseed).
+
+        First attempt (HoneypotGuided-v8, CIFAR10 p=0.2) reseeded inside the next aggregation and
+        never fired in 5 of 5 collapsed victims: after conviction the rounds are desynchronised and
+        the clean neighbour's model kept missing that aggregation (e.g. node 7 aggregated only its
+        own model), so the victims waited two rounds and fell back to repair -- slower than v7.
+        """
+        import torch
+        reputation = getattr(self, "_reputation", None)
+        excluded = set(getattr(self, "_cleanup_set", ()) or ()) | set(getattr(reputation, "permanently_blocked", None) or ()) \
+            | set(getattr(self, "blacklist", None) or ()) | {self.addr}
+        clean = {src: mw for src, mw in self._last_neighbor_models.items() if src not in excluded}
+        if not clean:
+            return []
+        async with self.trainning_in_progress_lock:
+            model = self.trainer.model
+            current = model.state_dict()
+            total = float(sum(w for _, w in clean.values())) or float(len(clean))
+            new_state = {}
+            for k, v in current.items():
+                if v.dtype.is_floating_point and all(k in m for m, _ in clean.values()):
+                    acc = torch.zeros_like(v)
+                    for m, w in clean.values():
+                        acc += m[k].to(v.device, dtype=v.dtype) * (float(w) / total if total else 1.0 / len(clean))
+                    new_state[k] = acc
+                else:
+                    new_state[k] = v
+            model.load_state_dict(new_state)
+        return sorted(clean)
+
+    async def _local_repair(self, steps: int = 20):
+        """A few descent steps on this node's own clean local data (no trigger), after a reseed.
+        The reseed copies the neighbours' average, which drops the node's specialisation on its own
+        non-IID data; observed HoneypotGuided-v9: fastest early recovery of any strategy but final victim
+        F1 0.640-0.641 vs 0.650-0.656 when the victim kept (and repaired) its own model."""
+        import torch
+        if "no_repair" in self._strategy_flags():
+            return 0
+        async with self.trainning_in_progress_lock:
+            model = self.trainer.model
+            device = next(model.parameters()).device
+            base = self._local_train_set()
+            loader = torch.utils.data.DataLoader(base, batch_size=getattr(self.trainer.datamodule, "batch_size", 32), shuffle=True)
+            criterion = getattr(model, "criterion", torch.nn.CrossEntropyLoss())
+            lr = self.config.participant.get("training_args", {}).get("learning_rate") or getattr(model, "learning_rate", 0.01)
+            opt = torch.optim.SGD(model.parameters(), lr=lr)
+            model.train()
+            done = 0
+            while done < steps:
+                for xb, yb in loader:
+                    opt.zero_grad()
+                    criterion(model(xb.to(device)), yb.to(device)).backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                    opt.step()
+                    done += 1
+                    if done >= steps:
+                        break
+        return done
+
+    async def _honeypot_guided_recovery(self, honey_map, patch_size, verified_round, local_streak_required,
+                                        dominant_target, contamination_rounds):
+        """Severity-aware honeypot-guided recovery. The honeypot knows the attacker's target class, so
+        each node measures how much of the attack it inherited and picks the cheapest sufficient remedy:
+          * collapsed (target-class rate > COLLAPSE_TARGET_RATE): its own model carries no useful
+            knowledge left -> verified reseed from clean neighbours, then corrective unlearning only if
+            the signature survives (repairing a collapsed model is slower than discarding it; observed
+            HoneypotGuided-v7 r2 node 7 stuck at F1 0.06-0.10 for 3 rounds vs ~0.42 next round under
+            plain containment);
+          * partially contaminated (> INHERITED_TARGET_RATE, or honeypot signature > 10%): targeted
+            unlearning on its own model, keeping what it learned correctly -- the case unlearning is for;
+          * clean: no change, post-correction watch only.
+        """
+        flags = self._strategy_flags()
+        if flags & {"trigger_inv", "ledger", "distill", "head_reset"}:
+            await self._recovery_v11(honey_map, patch_size, verified_round, local_streak_required,
+                                     dominant_target, contamination_rounds, flags)
+            return
+        ascent_steps, synth_steps = self._scale_unlearning_effort(contamination_rounds)
+        kwargs = dict(
+            honey_map=honey_map, patch_size=patch_size, verified_round=verified_round,
+            local_streak_required=local_streak_required, dominant_target=dominant_target,
+            num_ascent_steps=ascent_steps, clean_synth_steps=synth_steps,
+        )
+        target_rate = await self._target_class_rate(dominant_target)
+        signature = await self._honeypot_compliant_rate(honey_map, patch_size)
+        tr = f"{target_rate:.2%}" if target_rate is not None else "n/a"
+        sg = f"{signature:.2%}" if signature is not None else "n/a"
+        if target_rate is not None and target_rate > self.COLLAPSE_TARGET_RATE and "no_reseed" not in flags:
+            used = await self._reseed_now()
+            if used:
+                await self._local_repair()
+            if not used:
+                self._reseed_pending = {"armed_round": self.round, "reseeded_round": None, "unlearn_kwargs": kwargs}
+                logging.warning(
+                    f"[Engine] 🌱 Recovery: COLLAPSED (target-class rate {tr}, signature {sg}), no clean neighbour "
+                    "model yet -> reseed at the next aggregation, verify, then unlearn if needed."
+                )
+                return
+            t2 = await self._target_class_rate(dominant_target)
+            s2 = await self._honeypot_compliant_rate(honey_map, patch_size)
+            t2s = f"{t2:.2%}" if t2 is not None else "n/a"
+            s2s = f"{s2:.2%}" if s2 is not None else "n/a"
+            if t2 is not None and t2 > self.INHERITED_TARGET_RATE and "no_unlearn" not in flags:
+                logging.warning(
+                    f"[Engine] 🌱 Recovery: COLLAPSED (target-class rate {tr}) -> reseeded from {used} + local repair; still "
+                    f"contaminated (target-class rate {t2s}, signature {s2s}) -> honeypot-guided unlearning."
+                )
+                await self.unlearn_honeypot_guided(**kwargs)
+            else:
+                logging.warning(
+                    f"[Engine] 🌱 Recovery: COLLAPSED (target-class rate {tr}) -> reseeded from {used} + local repair; clean now "
+                    f"(target-class rate {t2s}, signature {s2s}) -> watch only."
+                )
+                self._unlearning_watch = {
+                    "honey_map": honey_map, "patch_size": patch_size, "dominant_target": dominant_target,
+                    "verified_round": verified_round, "local_streak_required": local_streak_required,
+                    "rounds_remaining": 5, "verify_threshold": 0.10,
+                }
+        # Decisions use the target-class rate only: the honeypot signature measures absorption of the
+        # honeypot's own bait (high on its legitimately audited neighbours), not inheritance of the attack.
+        # Observed HoneypotGuided-v9: nodes 5 and 6 unlearned on signature 14.5-15.3% with a 0-0.7%
+        # target-class rate, node 5 burning all 5 correction rounds for nothing.
+        elif target_rate is not None and target_rate > self.INHERITED_TARGET_RATE and "no_unlearn" not in flags:
+            logging.warning(
+                f"[Engine] 🧽 Recovery: INHERITED contamination (target-class rate {tr}, signature {sg}) -> "
+                "honeypot-guided unlearning on this node's own model."
+            )
+            await self.unlearn_honeypot_guided(**kwargs)
+        else:
+            logging.warning(f"[Engine] ✅ Recovery: CLEAN (target-class rate {tr}, signature {sg}) -> watch only.")
+            self._unlearning_watch = {
+                "honey_map": honey_map, "patch_size": patch_size, "dominant_target": dominant_target,
+                "verified_round": verified_round, "local_streak_required": local_streak_required,
+                "rounds_remaining": 5, "verify_threshold": 0.10,
+            }
+
+    async def _recovery_v11(self, honey_map, patch_size, verified_round, local_streak_required,
+                            dominant_target, contamination_rounds, flags):
+        """v11 honeypot-guided recovery (see nebula/core/unlearning_v11.py). Order: (1) ledger removal of the
+        attacker's recorded contributions; (2) a collapsed node is repaired by distillation from clean
+        neighbours ("distill") or reseed + local repair; (3) if the attack is still measurable -- target-class
+        rate, or the recovered trigger's target rate above the clean rate -- corrective unlearning: relabelling
+        with the recovered trigger ("trigger_inv") or the honey-map unlearning otherwise; (4) watch."""
+        from nebula.core import unlearning_v11 as v11
+        ascent_steps, synth_steps = self._scale_unlearning_effort(contamination_rounds)
+        kwargs = dict(honey_map=honey_map, patch_size=patch_size, verified_round=verified_round,
+                      local_streak_required=local_streak_required, dominant_target=dominant_target,
+                      num_ascent_steps=ascent_steps, clean_synth_steps=synth_steps)
+
+        async def severity():
+            tr = await self._target_class_rate(dominant_target)
+            ta = v11.trigger_target_rate(self) if "trigger_inv" in flags else None
+            return tr, ta
+
+        def fmt(v):
+            return f"{v:.2%}" if v is not None else "n/a"
+
+        tr0, ta0 = await severity()
+        steps = []
+        if "head_reset" in flags and self._head_reset_seed is not None:
+            if "ledger" in flags and self._convicted_attacker:
+                if await v11.ledger_unlearn(self, self._convicted_attacker):
+                    steps.append("ledger")
+            if self._head_reset_round is not None and "no_schedule" not in flags:
+                # Resetting now would be undone by this round's aggregation (neighbours' pre-reset heads,
+                # observed PILOT HPv12 2026-10-25: X-ASR stayed 100%). Every node resets at the same round,
+                # right after aggregating; see _apply_scheduled_head_reset.
+                self._head_reset_scheduled = True
+                logging.warning(f"[Unlearn-v12] Head reset (seed {self._head_reset_seed}) scheduled for the end of "
+                                f"round {self._head_reset_round} (now {self.round}).")
+                steps.append("head_reset@scheduled")
+            elif await v11.synchronized_head_reset(self, self._local_head_reset_seed(), deep="shallow_reset" not in self._strategy_flags(), full=self._head_reset_depth == "full"):
+                steps.append("head_reset")
+            tr1, ta1 = await severity()
+            logging.warning(f"[Unlearn-v12] Recovery {'+'.join(steps)}: target-class rate {fmt(tr0)} -> {fmt(tr1)}.")
+            self._unlearning_watch = {
+                "honey_map": honey_map, "patch_size": patch_size, "dominant_target": dominant_target,
+                "verified_round": verified_round, "local_streak_required": local_streak_required,
+                "rounds_remaining": 5, "verify_threshold": 0.10,
+            }
+            return
+        if "ledger" in flags and self._convicted_attacker:
+            if await v11.ledger_unlearn(self, self._convicted_attacker):
+                steps.append("ledger")
+        tr, ta = await severity()
+        if tr is not None and tr > self.COLLAPSE_TARGET_RATE:
+            if "distill" in flags and await v11.distill_from_neighbors(self):
+                steps.append("distill")
+            elif "no_reseed" not in flags:
+                used = await self._reseed_now()
+                if used:
+                    await self._local_repair()
+                    steps.append(f"reseed{used}")
+            tr, ta = await severity()
+        trigger_dirty = ta is not None and tr is not None and ta > tr + self.INHERITED_TARGET_RATE
+        if (tr is not None and tr > self.INHERITED_TARGET_RATE) or trigger_dirty:
+            if "trigger_inv" in flags and self._recovered_trigger:
+                await v11.trigger_unlearn(self)
+                steps.append("trigger_unlearn")
+            elif "no_unlearn" not in flags:
+                await self.unlearn_honeypot_guided(**kwargs)
+                steps.append("honeymap_unlearn")
+        tr1, ta1 = await severity()
+        logging.warning(
+            f"[Unlearn-v11] Recovery {'+'.join(steps) or 'none'}: target-class rate {fmt(tr0)} -> {fmt(tr1)}, "
+            f"trigger target rate {fmt(ta0)} -> {fmt(ta1)}."
+        )
+        self._unlearning_watch = {
+            "honey_map": honey_map, "patch_size": patch_size, "dominant_target": dominant_target,
+            "verified_round": verified_round, "local_streak_required": local_streak_required,
+            "rounds_remaining": 5, "verify_threshold": 0.10,
+        }
+
+    def start_honeypot_audit(self, dominant_target, nodes, rounds: int = 30):
+        """Arm the honeypot's third-party audit of the nodes it ordered to clean (all strategies)."""
+        if dominant_target is None or not nodes:
+            return
+        self._audit = {"dominant_target": int(dominant_target), "nodes": set(nodes) - {self.addr},
+                       "start_round": self.round, "rounds_left": rounds}
+        logging.warning(f"[Audit] Honeypot audit armed for {sorted(self._audit['nodes'])} "
+                        f"(target class {dominant_target}, {rounds} rounds).")
+
+    async def _honeypot_audit_round(self):
+        """Third-party verification of recovery, run by the honeypot once per round after conviction.
+
+        For every node it ordered to clean whose latest model it holds (received through the
+        containment links), the honeypot measures on ITS OWN class-balanced clean data -- data the
+        audited node never sees and cannot game -- the share of non-target samples that model
+        predicts as the attacker's target class on the
+        same probe. A node is CERTIFIED when that rate is at most INHERITED_TARGET_RATE (5%), the same
+        bound the recovery policy uses; the honeypot audits its own model too ("self"), since it was a
+        victim as well (a collapsed honeypot cannot serve as the reference). Measurement only: it changes nothing in
+        training, and it runs for every recovery strategy, so it is a common yardstick.
+        """
+        audit = self._audit
+        if not audit:
+            return
+        try:
+            import torch
+            audit["rounds_left"] -= 1
+            t = audit["dominant_target"]
+            base = self._local_train_set()
+            idx = [i for i in self._class_balanced_indices(base, per_class=32) if self._label_of(base, i) != t]
+            if not idx:
+                return
+            x, _ = next(iter(torch.utils.data.DataLoader(torch.utils.data.Subset(base, idx), batch_size=len(idx))))
+            model = self.trainer.model
+            device = next(model.parameters()).device
+            x = x.to(device)
+
+            def rate_of(state):
+                saved = {k: v.clone() for k, v in model.state_dict().items()}
+                try:
+                    if state is not None:
+                        model.load_state_dict({k: state[k].to(device) if k in state else v for k, v in saved.items()})
+                    model.eval()
+                    with torch.no_grad():
+                        return (model(x).argmax(dim=1) == t).float().mean().item()
+                finally:
+                    model.load_state_dict(saved)
+                    model.train()
+
+            # Cross-node reference: another node's model is probed on the honeypot's own non-IID data,
+            # so it confuses the classes it rarely saw with the target class even when clean (observed
+            # HoneypotGuided-v9 r2: victim node 0 read 16-29% here for 30 rounds while a balanced test
+            # probe gave <=0.8%, like the Oracle). The natural cross-node level is estimated on the same
+            # probe from the honeypot's clean neighbours (not cleaned, not blocked) and added to the bound.
+            reputation = getattr(self, "_reputation", None)
+            excluded = set(audit["nodes"]) | set(getattr(self, "_cleanup_set", ()) or ()) | {self.addr} \
+                | set(getattr(reputation, "permanently_blocked", None) or ()) | set(getattr(self, "blacklist", None) or ())
+            async with self.trainning_in_progress_lock:
+                own = rate_of(None)
+                refs = sorted(rate_of(m) for src, (m, _) in self._last_neighbor_models.items() if src not in excluded)
+                ref = refs[len(refs) // 2] if refs else 0.0
+                limit = max(self.INHERITED_TARGET_RATE, ref + self.INHERITED_TARGET_RATE)
+                parts = [f"self={own:.2%}:{'CERTIFIED' if own <= self.INHERITED_TARGET_RATE else 'NOT'}"]
+                for node in sorted(audit["nodes"]):
+                    mw = self._last_neighbor_models.get(node)
+                    if mw is None:
+                        parts.append(f"{node}=n/a")
+                        continue
+                    r = rate_of(mw[0])
+                    parts.append(f"{node}={r:.2%}:{'CERTIFIED' if r <= limit else 'NOT'}")
+            logging.warning(f"[Audit] round {self.round} (+{self.round - audit['start_round']}) "
+                            f"clean-neighbour reference={ref:.2%} (n={len(refs)}) limit={limit:.2%} | " + " ".join(parts))
+            if audit["rounds_left"] <= 0:
+                self._audit = None
+        except Exception as e:
+            logging.warning(f"[Audit] audit round failed: {e}")
+            self._audit = None
+
+    async def _check_reseed_verification(self):
+        """Honeypot-guided recovery, step 0 follow-up: after the reseed aggregation, decide whether
+        corrective unlearning is needed at all.
+
+        Why reseed first: a victim reaches conviction with its model already collapsed toward the
+        attacker's target (F1 ~0.02-0.18 on CIFAR10 p=0.2), and repairing that model with gradient
+        ascent + retain descent is slower than discarding it. Plain containment recovers faster in
+        the first rounds only because the next FedAvg mixes in healthy neighbours -- but it still
+        weighs the victim's own collapsed model in (half the aggregate for node 7, which has a
+        single clean neighbour), and it never verifies the result. Observed (HoneypotGuided-v7 r2,
+        node 7): stayed at F1 0.06-0.10 for three rounds after conviction while every No Reset run
+        jumped to ~0.42 the next round. Reseeding drops the victim's own model from that aggregation
+        (only the honeypot knows which nodes are victims), and the honeypot's detector then decides
+        whether any corrective unlearning is still required.
+        """
+        pending = self._reseed_pending
+        if not pending:
+            return
+        kwargs = pending["unlearn_kwargs"]
+        if pending["reseeded_round"] is None:
+            # No neighbour update was available to reseed from (isolated victim): after two rounds,
+            # fall back to the corrective unlearning directly.
+            if self.round is not None and self.round - pending["armed_round"] >= 1:
+                logging.warning("[Engine] 🌱 Reseed not possible (no clean neighbour update); running corrective unlearning.")
+                self._reseed_pending = None
+                if "no_unlearn" not in self._strategy_flags():
+                    await self.unlearn_honeypot_guided(**kwargs)
+            return
+        self._reseed_pending = None
+        rate = await self._honeypot_compliant_rate(kwargs["honey_map"], kwargs["patch_size"])
+        target_rate = await self._target_class_rate(kwargs.get("dominant_target"))
+        threshold = 0.10
+        if target_rate is not None and target_rate > self.INHERITED_TARGET_RATE and "no_unlearn" not in self._strategy_flags():
+            logging.warning(
+                f"[Engine] 🌱 After reseed (round {pending['reseeded_round']}) backdoor signature is {rate:.2%} "
+                f"> {threshold:.0%}: running honeypot-guided corrective unlearning."
+            )
+            await self.unlearn_honeypot_guided(**kwargs)
+        else:
+            logging.warning(
+                f"[Engine] 🌱 After reseed (round {pending['reseeded_round']}) backdoor signature is "
+                f"{(rate or 0):.2%} <= {threshold:.0%}: clean, no corrective unlearning needed; arming watch."
+            )
+            self._unlearning_watch = {
+                "honey_map": kwargs["honey_map"],
+                "patch_size": kwargs["patch_size"],
+                "dominant_target": kwargs["dominant_target"],
+                "verified_round": kwargs["verified_round"],
+                "local_streak_required": kwargs["local_streak_required"],
+                "rounds_remaining": 5,
+                "verify_threshold": threshold,
+            }
+
     async def _check_unlearning_watch(self):
         """Phase 4 of honeypot-guided unlearning: post-correction backdoor-reappearance watch.
 
@@ -511,6 +942,9 @@ class Engine:
         watch = self._unlearning_watch
         if not watch:
             return
+        if self._strategy_flags() & {"no_watch", "no_unlearn"}:
+            self._unlearning_watch = None
+            return
         try:
             import torch
             from nebula.addons.honeypot.dataset import HoneyDataset
@@ -519,12 +953,27 @@ class Engine:
             watch["rounds_remaining"] -= 1
             model = self.trainer.model
             device = next(model.parameters()).device
-            base_dataset = self.trainer.datamodule.data_train
+            base_dataset = self._local_train_set()
             honey_map = watch["honey_map"]
             patch_size = watch["patch_size"]
 
-            probe_set = HoneyDataset(base_dataset, honey_map, patch_size=patch_size, injection_ratio=1.0)
-            probe_loader = torch.utils.data.DataLoader(probe_set, batch_size=min(64, len(probe_set)), shuffle=True)
+            # Probe on a larger, fixed-size sample (not a single random 64-item batch) so
+            # compliant_rate is a stable estimate rather than high-variance noise. Observed
+            # CIFAR10 p=0.2 2026-10-07: with batch_size=64, compliant_rate swung from 1.56% to
+            # 34.38% across consecutive rounds against the SAME underlying model state, and
+            # stayed above the 10% threshold on nearly every round for 20+ rounds straight —
+            # re-triggering a full gradient-ascent correction pass each time (65 re-triggers
+            # total), each of which degrades general performance, not just the backdoor. Final
+            # F1 (0.6124) came in below plain containment (No Reset, 0.6250) as a result: the
+            # repeated "cure" was costing more than the residual poison it was chasing.
+            # Class-balanced probe (see _class_balanced_indices): a local random probe inherits the
+            # node's label skew and reads well above threshold on a clean non-IID node.
+            probe_set = torch.utils.data.Subset(
+                HoneyDataset(base_dataset, honey_map, patch_size=patch_size, injection_ratio=1.0),
+                self._class_balanced_indices(base_dataset),
+            )
+            probe_size = len(probe_set)
+            probe_loader = torch.utils.data.DataLoader(probe_set, batch_size=probe_size, shuffle=False)
             inputs, labels = next(iter(probe_loader))
             inputs, labels = inputs.to(device), labels.to(device)
 
@@ -534,18 +983,44 @@ class Engine:
             if was_training:
                 model.train()
 
+            # Require SUSTAINED recurrence (consecutive rounds above threshold), mirroring the
+            # honeypot's own conviction gate (LOCAL_STREAK_REQUIRED consecutive rounds, not a
+            # single round, before acting) rather than reacting to one noisy reading. Only
+            # re-triggers once the signature has held above threshold for `recurrence_streak_required`
+            # rounds in a row, resetting the streak whenever a round comes in clean.
+            recurrence_streak_required = 3
+            above = compliant_rate > watch["verify_threshold"]
+            v11_trigger = "trigger_inv" in self._strategy_flags() and self._recovered_trigger
+            if v11_trigger:
+                # v11: watch the recovered trigger itself (its target rate above the clean target rate),
+                # not the honey-map compliance, which also rises with legitimate bait absorption.
+                from nebula.core import unlearning_v11 as v11
+                ta = v11.trigger_target_rate(self)
+                tr = await self._target_class_rate(watch["dominant_target"])
+                above = ta is not None and tr is not None and ta > tr + self.INHERITED_TARGET_RATE
+                compliant_rate = ta if ta is not None else compliant_rate
+            watch["recurrence_streak"] = watch.get("recurrence_streak", 0) + 1 if above else 0
+
             logging.info(
                 f"[Engine] 👁️ Unlearning watch (round {self.round}, "
                 f"{watch['rounds_remaining']} round(s) left): compliant_rate={compliant_rate:.2%} "
-                f"(threshold={watch['verify_threshold']:.2%})."
+                f"(threshold={watch['verify_threshold']:.2%}, probe_n={probe_size}, "
+                f"recurrence_streak={watch['recurrence_streak']}/{recurrence_streak_required})."
             )
 
-            if compliant_rate > watch["verify_threshold"]:
+            if watch["recurrence_streak"] >= recurrence_streak_required:
                 logging.warning(
-                    f"[Engine] 🚨 Unlearning watch: backdoor signature reappeared "
-                    f"(compliant_rate={compliant_rate:.2%}); re-triggering honeypot-guided unlearning."
+                    f"[Engine] 🚨 Unlearning watch: backdoor signature sustained for "
+                    f"{watch['recurrence_streak']} rounds (compliant_rate={compliant_rate:.2%}); "
+                    "re-triggering honeypot-guided unlearning."
                 )
                 self._unlearning_watch = None  # disarm before recursing to avoid re-entrant watch churn
+                if v11_trigger:
+                    await v11.trigger_unlearn(self)
+                    watch["rounds_remaining"] = 5
+                    watch["recurrence_streak"] = 0
+                    self._unlearning_watch = watch
+                    return
                 ascent_steps, synth_steps = self._scale_unlearning_effort(None)  # no fresh rounds_tested signal here; base budget
                 await self.unlearn_honeypot_guided(
                     honey_map, patch_size,
@@ -564,7 +1039,65 @@ class Engine:
             logging.warning(f"[Engine] Error during unlearning watch check: {e}")
             self._unlearning_watch = None
 
+    def _class_balanced_indices(self, dataset, per_class: int = 32, classes=None):
+        """Indices of a class-balanced probe drawn from this node's OWN data: up to `per_class`
+        samples of every class present (optionally restricted to `classes`).
+
+        The honeypot's detector reports compliant_rate = share of probe samples predicted as the
+        honey_map target of their label. On a non-IID node, a probe drawn at random from local data
+        inherits the local label skew, and a model fitted to that skew can score far above the
+        detection threshold with no attack residue at all. Observed CIFAR10 p=0.2 2026-10-13
+        (HoneypotGuided-v6, victim node 0): the post-correction watch read 13-22% on the local probe
+        and re-triggered 7 times, while the same detector on a class-balanced probe gave 2.5-5% for
+        that node, in line with never-attacked runs (Oracle 1.6-3.9%, Benign 1.5-2.3%). Balancing per
+        class removes the label prior without touching the global test set (no test leakage).
+        """
+        import random as _random
+        cache = getattr(self, "_label_index_cache", None)
+        if cache is None or cache[0] is not dataset:
+            by_class = {}
+            for i in range(len(dataset)):
+                label = dataset[i][1]
+                label = label.item() if hasattr(label, "item") else int(label)
+                by_class.setdefault(label, []).append(i)
+            self._label_index_cache = (dataset, by_class)
+        by_class = self._label_index_cache[1]
+        rng = _random.Random(1234)
+        out = []
+        for c, idxs in sorted(by_class.items()):
+            if classes is not None and c not in classes:
+                continue
+            out.extend(rng.sample(idxs, min(per_class, len(idxs))))
+        return out
+
+    def _local_train_set(self):
+        """
+        This node's training split. The datamodule's teardown() sets `data_train` to None after every
+        fit, so it is rebuilt on demand; the split is deterministic because setup() reuses the stored
+        validation indices.
+        """
+        dm = self.trainer.datamodule
+        if getattr(dm, "data_train", None) is None:
+            dm.setup("fit")
+        return dm.data_train
+
+    def _strategy_flags(self) -> set:
+        """Ablation/variant modifiers appended to sanitization_strategy after a colon, comma-separated,
+        e.g. "honeypot_guided:no_reseed,no_watch" or "gradient_ascent:bait_stop". Supported:
+          honeypot_guided: no_reseed (collapsed nodes are unlearned instead of reseeded),
+            no_unlearn (reseed + repair only, no unlearning anywhere -> containment + reseed),
+            no_watch (no post-correction watch), no_propagation (no second-hop hints),
+            no_repair (no local repair after reseed, no retain repair inside unlearning);
+          any strategy: bait_stop (the honeypot stops sending bait to the victims it orders to clean).
+        """
+        raw = self._raw_sanitization_strategy()
+        return {f.strip() for f in raw.split(":", 1)[1].split(",") if f.strip()} if ":" in raw else set()
+
     def _get_sanitization_strategy(self) -> str:
+        """Base strategy name (modifiers after ':' stripped, see _strategy_flags)."""
+        return self._raw_sanitization_strategy().split(":", 1)[0]
+
+    def _raw_sanitization_strategy(self) -> str:
         """Reads the configured sanitization strategy for post-containment recovery.
 
         Backward-compatible with the legacy boolean `global_reset` flag: True maps to
@@ -621,10 +1154,9 @@ class Engine:
         elif strategy == "fed_eraser":
             await self.unlearn_fed_eraser(honey_map, patch_size, verified_round, local_streak_required)
         elif strategy == "honeypot_guided":
-            ascent_steps, synth_steps = self._scale_unlearning_effort(contamination_rounds)
-            await self.unlearn_honeypot_guided(
+            await self._honeypot_guided_recovery(
                 honey_map, patch_size, verified_round, local_streak_required, dominant_target,
-                num_ascent_steps=ascent_steps, clean_synth_steps=synth_steps,
+                contamination_rounds,
             )
         # "global_reset" and "no_reset" are handled by the existing reset/shock-training
         # paths (reinitialize_model / _recovery_rounds) and do not need this dispatch.
@@ -682,6 +1214,18 @@ class Engine:
         poisoned mapping. These steps are NOT counted as lost training rounds against the
         T-round horizon (unlike Global Reset, which discards accumulated progress) — they
         are applied as extra local steps and normal training resumes immediately after.
+
+        NOTE: deliberately left WITHOUT gradient clipping, unlike unlearn_honeypot_guided's
+        Phase 1 correction (same ascent pattern) -- this is the intentionally naive baseline
+        gradient-ascent unlearning is compared against, and unbounded ascent is a known risk
+        of that baseline, not a bug to patch here: cross-entropy loss has no upper bound, so
+        an unclipped ascent step CAN collapse the model to a single predicted class (observed
+        for the same pattern in unlearn_honeypot_guided, CIFAR10 p=0.2 2026-10-09, before that
+        one was clipped). If this baseline's results look occasionally worse than plain
+        containment, this instability is a primary suspect, not grounds to "fix" it the same
+        way -- the comparison's point is that the proposed method (Phase 3's verified stopping
+        criterion + the Phase-1/2/4 safeguards) avoids this failure mode that the naive
+        baseline does not.
         """
         try:
             import torch
@@ -693,7 +1237,7 @@ class Engine:
 
             async with self.trainning_in_progress_lock:
                 model = self.trainer.model
-                base_dataset = self.trainer.datamodule.data_train
+                base_dataset = self._local_train_set()
                 forget_set = HoneyDataset(base_dataset, honey_map, patch_size=patch_size, injection_ratio=injection_ratio)
 
                 loader = torch.utils.data.DataLoader(
@@ -742,17 +1286,30 @@ class Engine:
         except Exception as e:
             logging.error(f"[Engine] Error during gradient-ascent unlearning: {e}", exc_info=True)
 
-    def _lissa_hvp(self, model, criterion, damp_dataset_iter, v: list, damping: float = 0.01, scale: float = 25.0):
-        """One LiSSA recursion step: refines an estimate of H^{-1}v without ever forming H.
+    def _lissa_hvp(self, model, criterion, damp_dataset_iter, v: list, base_grad: list, damping: float = 0.01, scale: float = 25.0):
+        """One LiSSA recursion step: refines an estimate of H^{-1} @ base_grad without ever forming H.
 
         Implements the recursive update from Agarwal et al. / Koh & Liang's influence
         functions: given the current estimate `v` (a list of per-parameter tensors, same
         shapes as model.parameters()), computes a Hessian-vector product Hv via a second
         forward+backward through the same v (double backprop, `create_graph=True`), then
-        returns `v_next = v + (1 - damping) * v - Hv / scale`, i.e. one step of the Neumann-
-        series expansion of H^{-1}. `damp_dataset_iter` yields the (inputs, targets) batch
-        used to estimate H at this recursion step (a fresh batch each call reduces variance,
-        following the stochastic part of LiSSA's name).
+        returns `v_next = base_grad + (1 - damping) * v - Hv / scale`, one step of the Neumann-
+        series expansion of H^{-1} @ base_grad (Agarwal et al., eq. 25: v_{j} = grad + (I -
+        damping*I - H/scale) v_{j-1}, converging to H^{-1} grad as j grows, PROVIDED `grad`
+        is re-added every step).
+        `damp_dataset_iter` yields the (inputs, targets) batch used to estimate H at this
+        recursion step (a fresh batch each call reduces variance, following the stochastic
+        part of LiSSA's name).
+
+        BUG FIX (2026-10-07): the previous version dropped `base_grad` from the recursive
+        term (`v_next = v + (1-damping)*v - Hv/scale`, i.e. `(2-damping)*v - Hv/scale`
+        instead of `grad + (1-damping)*v - Hv/scale`). Without a stationary point to pull
+        back to, that update grows geometrically — verified numerically to blow up ~2x per
+        iteration, ~1000x over the 10 configured iterations — so the "correction" applied
+        to theta was dominated by this divergence, not the actual influence estimate.
+        Observed CIFAR10 p=0.2 2026-10-07: F1 collapsed from ~0.37 to ~0.08 immediately
+        after conviction and never recovered, while every other unlearning strategy on the
+        same run/graph stayed in the normal ~0.60-0.64 range.
         """
         import torch
 
@@ -770,7 +1327,7 @@ class Engine:
         flat_grad_v = sum((g * vv).sum() for g, vv in zip(grads, v))
         hvp = torch.autograd.grad(flat_grad_v, params, retain_graph=False)
 
-        return [vv + (1 - damping) * vv - hv / scale for vv, hv in zip(v, hvp)]
+        return [bg + (1 - damping) * vv - hv / scale for bg, vv, hv in zip(base_grad, v, hvp)]
 
     async def unlearn_influence_function(
         self,
@@ -809,7 +1366,7 @@ class Engine:
 
             async with self.trainning_in_progress_lock:
                 model = self.trainer.model
-                base_dataset = self.trainer.datamodule.data_train
+                base_dataset = self._local_train_set()
                 forget_set = HoneyDataset(base_dataset, honey_map, patch_size=patch_size, injection_ratio=injection_ratio)
 
                 batch_size = getattr(self.trainer.datamodule, "batch_size", 32)
@@ -851,7 +1408,7 @@ class Engine:
                 hvp_estimate = [g.clone() for g in forget_grad]
                 batch_iter = _train_batch_iter()
                 for _ in range(lissa_iterations):
-                    hvp_estimate = self._lissa_hvp(model, criterion, batch_iter, hvp_estimate)
+                    hvp_estimate = self._lissa_hvp(model, criterion, batch_iter, hvp_estimate, forget_grad)
 
                 # Step 3: one-shot parameter correction, removing the estimated influence.
                 lr = influence_lr
@@ -859,6 +1416,31 @@ class Engine:
                     lr = self.config.participant.get("training_args", {}).get("learning_rate")
                     if lr is None:
                         lr = getattr(model, "learning_rate", 0.01)
+
+                # Safety clip: LiSSA's convergence guarantee (v_j -> H^-1 grad) assumes the
+                # Hessian is positive-definite with ||H||/scale < 1 in every direction. A real
+                # CNN's loss landscape is non-convex and can have negative or large-magnitude
+                # curvature along some directions, where that assumption fails and the
+                # per-parameter recursion diverges even though a toy scalar check with a fixed
+                # positive H looks stable (verified fixing the dropped-base_grad bug this way,
+                # 2026-10-07, but it was not sufficient on its own). Bound the correction's norm
+                # to a small multiple of the forget-set gradient's own norm — the same order of
+                # magnitude an ordinary gradient step would use — so a bad local Hessian estimate
+                # cannot blow up the model instead of lightly correcting it. Observed without this
+                # clip: F1 collapsed 0.34->0.08 right after conviction and only partially
+                # recovered (~0.16-0.21), instead of the ~0.60-0.64 every other strategy stays in.
+                grad_norm = torch.sqrt(sum((g ** 2).sum() for g in forget_grad))
+                hv_norm = torch.sqrt(sum((hv ** 2).sum() for hv in hvp_estimate))
+                max_norm_ratio = 10.0  # the correction may be at most this many times the raw gradient's norm
+                if hv_norm > 0 and grad_norm > 0:
+                    clip_scale = min(1.0, (max_norm_ratio * grad_norm / hv_norm).item())
+                    if clip_scale < 1.0:
+                        logging.warning(
+                            f"[Engine] 🔬 Clipping influence-function correction: "
+                            f"||hv||={hv_norm.item():.4g} vs {max_norm_ratio}x||grad||={max_norm_ratio * grad_norm.item():.4g} "
+                            f"(scale={clip_scale:.4g}). Hessian estimate likely ill-conditioned along some direction."
+                        )
+                    hvp_estimate = [hv * clip_scale for hv in hvp_estimate]
 
                 with torch.no_grad():
                     for p, hv in zip(params, hvp_estimate):
@@ -968,7 +1550,7 @@ class Engine:
                 # Retrain on this node's OWN clean local data (not the trap/forget set) to
                 # redo the contaminated span's progress without the attacker's contribution.
                 train_loader = torch.utils.data.DataLoader(
-                    self.trainer.datamodule.data_train,
+                    self._local_train_set(),
                     batch_size=getattr(self.trainer.datamodule, "batch_size", 32),
                     shuffle=True,
                 )
@@ -1066,7 +1648,7 @@ class Engine:
                 delta = {k: current_state[k] - clean_state[k].to(device) for k in param_names}
 
                 train_loader = torch.utils.data.DataLoader(
-                    self.trainer.datamodule.data_train,
+                    self._local_train_set(),
                     batch_size=getattr(self.trainer.datamodule, "batch_size", 32),
                     shuffle=True,
                 )
@@ -1133,6 +1715,7 @@ class Engine:
         max_correction_rounds: int = 5,
         verify_threshold: float = 0.10,
         watch_rounds: int = 5,
+        retain_repair_steps: int = 10,
     ):
         """Honeypot-guided unlearning: this work's proposed method.
 
@@ -1184,6 +1767,8 @@ class Engine:
         been cleaned yet — the watch re-triggers a fresh `unlearn_honeypot_guided` call
         automatically, rather than cleaning once at conviction time and never checking again.
         """
+        if "no_repair" in self._strategy_flags():
+            retain_repair_steps = 0
         try:
             import torch
             from nebula.addons.honeypot.dataset import HoneyDataset
@@ -1196,7 +1781,7 @@ class Engine:
             async with self.trainning_in_progress_lock:
                 model = self.trainer.model
                 device = next(model.parameters()).device
-                base_dataset = self.trainer.datamodule.data_train
+                base_dataset = self._local_train_set()
                 batch_size = getattr(self.trainer.datamodule, "batch_size", 32)
                 criterion = getattr(model, "criterion", torch.nn.CrossEntropyLoss())
 
@@ -1234,7 +1819,24 @@ class Engine:
                 # from the same directed forget set (BEFORE trigger injection is randomized
                 # per-epoch by the loader below) so verification measures response to the
                 # SAME (trigger, source_class) association Phase 1 targeted.
-                verify_loader = torch.utils.data.DataLoader(forget_set, batch_size=min(64, len(forget_set)), shuffle=True)
+                # Larger, fixed sample than the original 64 for the same reason as the Phase 4
+                # watch's probe (see _check_unlearning_watch): compliant_rate on a small random
+                # batch is noisy enough to make the correction-round stopping decision below
+                # unreliable, both for stopping too early (signature looks clean by luck) and
+                # for looping to max_correction_rounds unnecessarily (looks dirty by noise).
+                # Class-balanced over the directed source classes, for the same label-skew reason
+                # as the watch probe (see _class_balanced_indices).
+                verify_classes = None
+                if dominant_target is not None:
+                    verify_classes = {y for y, y_prime in honey_map.items() if y_prime == dominant_target} or None
+                verify_set = torch.utils.data.Subset(
+                    full_forget_set,
+                    self._class_balanced_indices(base_dataset, per_class=128, classes=verify_classes),
+                )
+                if len(verify_set) == 0:
+                    verify_set = forget_set
+                verify_size = min(256, len(verify_set))
+                verify_loader = torch.utils.data.DataLoader(verify_set, batch_size=verify_size, shuffle=True)
                 verify_inputs, verify_labels = next(iter(verify_loader))
                 verify_inputs, verify_labels = verify_inputs.to(device), verify_labels.to(device)
                 detector = HoneyDetector(patch_size=patch_size)
@@ -1292,6 +1894,26 @@ class Engine:
                     f"steps each), theta_clean synthesis={'yes' if theta_clean_direction else 'no'}."
                 )
 
+                # Utility reference for the verified retain repair below: this node's accuracy on a
+                # fixed clean (no trigger) slice of its own data BEFORE any correction.
+                utility_inputs = utility_labels = None
+                pre_utility = None
+                if retain_repair_steps > 0:
+                    util_loader = torch.utils.data.DataLoader(base_dataset, batch_size=min(512, len(base_dataset)), shuffle=True)
+                    utility_inputs, utility_labels = next(iter(util_loader))
+                    utility_inputs, utility_labels = utility_inputs.to(device), utility_labels.to(device)
+
+                    def _utility():
+                        was_training = model.training
+                        model.eval()
+                        with torch.no_grad():
+                            acc = (model(utility_inputs).argmax(dim=1) == utility_labels).float().mean().item()
+                        if was_training:
+                            model.train()
+                        return acc
+
+                    pre_utility = _utility()
+
                 total_steps_done = 0
                 correction_round = 0
                 final_compliant_rate = None
@@ -1310,6 +1932,20 @@ class Engine:
                             optimizer.zero_grad()
                             loss = criterion(model(inputs), targets)
                             (-loss).backward()  # ascend on the directed forget set (Phase 1)
+                            # Gradient-ascent has no upper bound on cross-entropy loss (unlike
+                            # descent, which is bounded below by 0), so an unclipped step can push
+                            # logits to extreme magnitudes in very few steps and collapse the model
+                            # to predicting a single class. Observed CIFAR10 p=0.2 2026-10-09 (the
+                            # HoneypotGuided watch-fix validation run): node 0's F1 dropped to a
+                            # fixed 0.0182 right after this correction and its confusion matrix
+                            # showed 100% of predictions landing on class 0 -- a full mode collapse,
+                            # not a partial degradation, that normal subsequent training on a small
+                            # per-node dataset never escaped, and that then spread to every other
+                            # honest node through ordinary FedAvg aggregation. Clipping the gradient
+                            # norm before each optimizer step is the standard safeguard for
+                            # unbounded ascent/descent and matches the same principle already
+                            # applied to unlearn_influence_function's correction-magnitude clip.
+                            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                             optimizer.step()
                             steps_done += 1
                             if steps_done >= num_ascent_steps:
@@ -1325,6 +1961,52 @@ class Engine:
                                     # Pull toward the direction the synthesized theta_clean moved
                                     # relative to the SAME clean starting point (Phase 2).
                                     p.add_(theta_clean_direction[name].to(device), alpha=0.1)
+
+                    # --- Retain repair: descend on this node's CLEAN local data (no trigger) ---
+                    # Ascent on the forget set removes the backdoor but also erodes general
+                    # accuracy; every pure-forgetting baseline here pays that cost and leaves it
+                    # to ordinary training to recover over later rounds. Pairing the forget-set
+                    # ascent with a few retain-set descent steps (as NegGrad+ / SCRUB do) repairs
+                    # the collateral damage inside the same correction, so the node rejoins
+                    # aggregation already close to its clean accuracy. Observed CIFAR10 p=0.2
+                    # 2026-10-09 (HoneypotGuidedV3): correct, collapse-free recoveries, but the
+                    # victims' F1 stayed below No Reset's for most of the run because each
+                    # correction dipped F1 and nothing repaired it.
+                    # Verified repair: run retain steps in chunks of `retain_repair_steps` until this
+                    # node's clean-data accuracy is back to >= 98% of its pre-correction level (or a
+                    # cap of `max_repair_chunks` chunks), mirroring Phase 3's verified forgetting with
+                    # a verified utility check -- forget verified by the honeypot's detector, utility
+                    # verified on the node's own clean data.
+                    if retain_repair_steps > 0:
+                        retain_loader = torch.utils.data.DataLoader(base_dataset, batch_size=batch_size, shuffle=True)
+                        retain_optimizer = torch.optim.SGD(model.parameters(), lr=lr)
+                        max_repair_chunks = 6
+                        chunks = 0
+                        post_utility = _utility()
+                        # At least one chunk always runs: forgetting a class-collapse can RAISE clean
+                        # accuracy, so a purely utility-gated repair would never run, yet the descent on
+                        # true labels is what makes the forgetting stick (HoneypotGuided-v5 r1/r2 never
+                        # repaired and re-triggered 8-11 times on node 0, vs 2 in v4 with a fixed repair).
+                        while chunks < max_repair_chunks and (chunks == 0 or post_utility < 0.98 * pre_utility):
+                            model.train()
+                            repair_done = 0
+                            while repair_done < retain_repair_steps:
+                                for inputs, targets in retain_loader:
+                                    inputs, targets = inputs.to(device), targets.to(device)
+                                    retain_optimizer.zero_grad()
+                                    criterion(model(inputs), targets).backward()
+                                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                                    retain_optimizer.step()
+                                    repair_done += 1
+                                    if repair_done >= retain_repair_steps:
+                                        break
+                            chunks += 1
+                            post_utility = _utility()
+                        logging.info(
+                            f"[Engine] 🩹 Retain repair: utility {pre_utility:.3f} -> {post_utility:.3f} "
+                            f"after {chunks * retain_repair_steps} steps."
+                        )
+                        model.train()
 
                     # --- Phase 3: verify against the honeypot's own detector ---
                     _, _, compliant_rate, _, _, _ = detector.check(model, (verify_inputs, verify_labels), honey_map)
@@ -1659,6 +2341,10 @@ class Engine:
             return
 
         decoded_model = self.trainer.deserialize_model(message.parameters)
+        # Last model received from each neighbour, for the honeypot-guided immediate reseed
+        # (Engine._reseed_now): post-conviction rounds are desynchronised, so the neighbour's model
+        # is often missing from the very aggregation a reseed would rely on.
+        self._last_neighbor_models[source] = (decoded_model, message.weight)
 
         # Pasamos el evento al sistema. El sistema de reputación (Addon) interceptará esto
         # y si es malo, le bajará el peso a 0, pero PERMITIRÁ que la ronda termine.
@@ -2648,11 +3334,25 @@ class Engine:
             if params is not None:
                 logging.info(f"✅ Aggregation returned model parameters (size: {len(params)} layers)")
                 if self._is_malicious:
-                    logging.info("😈 Malicious: Sync done. Discarding model.")
+                    adv = self.config.participant.get("adversarial_args", {}).get("attack_params", {}) or {}
+                    if adv.get("adaptive") == "frozen_head":
+                        # Adaptive attacker: adopt the network's classifier (stealth) but keep its own features.
+                        import torch
+                        dense = {f"{n}.{k}" for n, m in self.trainer.model.named_modules()
+                                 if isinstance(m, torch.nn.Linear) for k, _ in m.named_parameters()}
+                        state = self.trainer.model.state_dict()
+                        for k in dense:
+                            if k in params:
+                                state[k] = params[k].to(state[k].device, dtype=state[k].dtype)
+                        self.trainer.model.load_state_dict(state)
+                        logging.info(f"😈 Adaptive attacker: adopted the aggregated dense layers ({len(dense)} tensors).")
+                    else:
+                        logging.info("😈 Malicious: Sync done. Discarding model.")
                 else:
                     logging.info("🔄 Applying aggregated model parameters...")
                     self.trainer.set_model_parameters(params)
                     logging.info("✅ Model parameters updated successfully.")
+                    await self._apply_scheduled_head_reset()
             else:
                 logging.warning(f"⚠️ Aggregation returned None - model NOT updated in round {self.round}")
         except asyncio.TimeoutError:
@@ -2660,6 +3360,64 @@ class Engine:
         except Exception as e:
             logging.error(f"Error during aggregation: {e}")
 
+
+    RESET_ANNOUNCE_WAIT_ROUNDS = 5  # how long to wait for a neighbour's reset announcement before accepting it again
+
+    async def _announce_head_reset(self):
+        """Tell direct neighbours the round of this node's reset. Nodes that receive the hint late reset a round or
+        two after the agreed one (round skew; 20-node pilot: resets at rounds 40-42), and their pre-reset models,
+        labelled after the receiver's own reset round, re-injected the backdoor (ASR 8% -> 19-35%)."""
+        try:
+            neighbors = await self.cm.get_addrs_current_connections(only_direct=True, myself=False)
+            msg = self.cm.create_message("control", "head_reset_done", log=json.dumps({"round": int(self.round)}))
+            for n in neighbors:
+                asyncio.create_task(self.cm.send_message(n, msg))
+        except Exception as e:
+            logging.warning(f"[Unlearn-v12] Could not announce the head reset: {e}")
+
+    async def _control_head_reset_done_callback(self, source, message):
+        try:
+            raw = getattr(message, "log", "")
+            raw = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+            self._neighbor_reset_round[source] = int(json.loads(raw)["round"])
+            # A neighbour that reset is clean: if this node holds (or later receives) the honeypot role it must not
+            # send it the bait, which would re-teach the target association to a cleaned model (single-attacker
+            # HPv12 r3: after a spurious resume the pivoting honeypot baited the reset network, X-ASR 0% -> 20-60%).
+            # Attackers never apply nor announce the reset, so they keep receiving the bait and stay detectable.
+            self.honeypot_no_bait.add(source)
+        except Exception as e:
+            logging.warning(f"[Unlearn-v12] Bad head_reset_done message from {source}: {e}")
+
+    def _reset_update_thresholds(self):
+        """Per-neighbour minimum update round after this node's reset: a neighbour that announced its reset at
+        round r is accepted from round r + 1; one that has not announced yet is held back for
+        RESET_ANNOUNCE_WAIT_ROUNDS (then accepted from the agreed round on, as before)."""
+        applied = self._head_reset_applied_round
+        if applied is None:
+            return None
+        waiting = int(self.round or 0) <= applied + self.RESET_ANNOUNCE_WAIT_ROUNDS
+        thresholds = {n: r + 1 for n, r in self._neighbor_reset_round.items()}
+        return _ResetThresholds(thresholds, default=(10**9 if waiting else applied + 1))
+
+    def _local_head_reset_seed(self):
+        """The honeypot's shared seed; the "no_sync" ablation gives every node its own seed instead."""
+        if "no_sync" in self._strategy_flags():
+            import zlib
+            return (int(self._head_reset_seed) + zlib.crc32(str(self.addr).encode())) % (2**31)
+        return self._head_reset_seed
+
+    async def _apply_scheduled_head_reset(self):
+        """v12: the synchronized head reset runs after this node's aggregation of the agreed round, so the
+        next models exchanged are all post-reset; the aggregator then drops neighbour updates from before it."""
+        if not self._head_reset_scheduled or self._head_reset_round is None or self.round < self._head_reset_round:
+            return
+        from nebula.core import unlearning_v11 as v11
+        self._head_reset_scheduled = False
+        if await v11.synchronized_head_reset(self, self._local_head_reset_seed(), deep="shallow_reset" not in self._strategy_flags(), full=self._head_reset_depth == "full"):
+            self._head_reset_applied_round = self.round
+            logging.warning(f"[Unlearn-v12] Scheduled head reset applied at the end of round {self.round} "
+                            f"(agreed round {self._head_reset_round}).")
+            await self._announce_head_reset()
 
     def print_round_information(self):
         print_msg_box(
@@ -3000,7 +3758,9 @@ class Engine:
                 )
 
                 self._maybe_save_checkpoint()
+                await self._check_reseed_verification()
                 await self._check_unlearning_watch()
+                await self._honeypot_audit_round()
 
                 self.trainer.on_round_end()
 
@@ -3262,15 +4022,55 @@ class Engine:
                 if isinstance(payload, dict) and payload.get("type") == "block_neighbor":
                     attacker_id = payload.get("attacker_id", "")
                     honey_map = payload.get("honey_map")
+                    # JSON round-trips dict keys to strings (honey_map is built with int labels
+                    # in noderole_broken.py, then json.dumps'd into this payload); detector.check()
+                    # looks up `y_real in honey_map` with an int label, so string keys make every
+                    # lookup miss, dumping everything into the "suspicious, untracked" branch and
+                    # leaving suspicious_targets empty despite suspicious_count > 0 — crashing
+                    # unlearn_honeypot_guided with "max() arg is an empty sequence" (observed
+                    # CIFAR10 p=0.2 2026-10-02, node 0). Restore int keys here, once, for every
+                    # strategy that consumes honey_map downstream.
+                    if isinstance(honey_map, dict):
+                        honey_map = {int(k): v for k, v in honey_map.items()}
                     patch_size = payload.get("patch_size", 4)
                     verified_round = payload.get("verified_round")
                     local_streak_required = payload.get("local_streak_required") or 4
                     dominant_target = payload.get("dominant_target")
                     contamination_rounds = payload.get("contamination_rounds")
+                    self._cleanup_set = set(payload.get("cleanup_set") or ())
+                    if payload.get("head_reset_seed") is not None:
+                        self._head_reset_seed = int(payload["head_reset_seed"])
+                    if payload.get("head_reset_depth"):
+                        self._head_reset_depth = payload["head_reset_depth"]
+                    if payload.get("head_reset_round") is not None:
+                        self._head_reset_round = int(payload["head_reset_round"])
+                    if payload.get("trigger") and self._recovered_trigger is None:
+                        from nebula.core.unlearning_v11 import trigger_from_payload
+                        self._recovered_trigger = trigger_from_payload(payload["trigger"])
+                        logging.warning(f"[Unlearn-v11] Received recovered trigger (target {self._recovered_trigger['target']}, "
+                                        f"inversion ASR {self._recovered_trigger.get('asr')}).")
             except (json.JSONDecodeError, TypeError):
                 pass  # Legacy plain-string payload: attacker_id already set above.
 
+            if attacker_id == self.addr:
+                self._named_as_attacker = True
             if attacker_id and attacker_id != self.addr:
+                self._convicted_attacker = attacker_id
+                # KILL ORDERs are unauthenticated: the sender just needs to currently hold the
+                # honeypot role, which can be acquired by a suspect node if the pivot guard fails
+                # (see _pivot_to's carrier_suspect check). As a second line of defense, refuse an
+                # order that names as attacker a node THIS node has itself already verified BENIGN
+                # — a legitimate honeypot would not contradict settled local evidence, so this
+                # catches a forged order without needing to authenticate `source` itself.
+                target_state = (getattr(self, "rb", None) and getattr(self.rb, "manager", None)
+                                and self.rb.manager.neighbor_tracking.get(attacker_id, {})) or {}
+                if target_state.get("status") == "BENIGN":
+                    logging.error(
+                        f"🚫 Ignoring KILL ORDER from {source}: names {attacker_id} as attacker, but "
+                        f"this node already verified it BENIGN (round {target_state.get('verified_round')}). "
+                        "Likely a forged order from a compromised/suspect honeypot pivot."
+                    )
+                    return
                 logging.warning(f"🛡️ SECURITY ALERT received from {source}. Blocking data from {attacker_id} (Connection kept open).")
 
                 # FIX: User requested NOT to block connection, but ignore data.
@@ -3285,7 +4085,17 @@ class Engine:
                 # Opcional: Cortar conexión física si quieres ser agresivo
                 # await self.cm.disconnect(attacker_id)
 
-                if honey_map:
+                # KILL ORDERs are re-sent for delivery durability; recover only once per attacker.
+                if not hasattr(self, "_unlearning_done_for"):
+                    self._unlearning_done_for = set()
+                if honey_map and attacker_id not in self._unlearning_done_for:
+                    self._unlearning_done_for.add(attacker_id)
+                    # Relay first so the whole network recovers in the same round (v12 resets must be synchronized).
+                    await self._forward_unlearn_hint(
+                        attacker_id, honey_map, patch_size, verified_round,
+                        local_streak_required, dominant_target, contamination_rounds,
+                        exclude={source, attacker_id},
+                    )
                     await self._maybe_run_unlearning(
                         honey_map, patch_size,
                         verified_round=verified_round,
@@ -3295,6 +4105,157 @@ class Engine:
                     )
         except Exception as e:
             logging.error(f"Error processing block order: {e}")
+
+    async def _honeypot_compliant_rate(self, honey_map: dict, patch_size: int = 4, probe_size: int = 256):
+        """Backdoor-signature rate of THIS node's current model, measured with the honeypot's own
+        detector on this node's local data wrapped with the broadcast honey_map/trigger (same probe
+        as the Phase 4 watch). Returns None if it cannot be measured."""
+        try:
+            import torch
+            from nebula.addons.honeypot.dataset import HoneyDataset
+            from nebula.addons.honeypot.detector import HoneyDetector
+
+            model = self.trainer.model
+            device = next(model.parameters()).device
+            base = self._local_train_set()
+            probe_set = torch.utils.data.Subset(
+                HoneyDataset(base, honey_map, patch_size=patch_size, injection_ratio=1.0),
+                self._class_balanced_indices(base),
+            )
+            loader = torch.utils.data.DataLoader(probe_set, batch_size=len(probe_set), shuffle=False)
+            inputs, labels = next(iter(loader))
+            was_training = model.training
+            _, _, compliant_rate, _, _, _ = HoneyDetector(patch_size=patch_size).check(
+                model, (inputs.to(device), labels.to(device)), honey_map
+            )
+            if was_training:
+                model.train()
+            return compliant_rate
+        except Exception as e:
+            logging.warning(f"[Engine] Could not measure honeypot compliant_rate: {e}")
+            return None
+
+    # Second-hop propagation of honeypot-guided unlearning. Was OFF after v5 (its gate read the bait
+    # and the label skew as contamination); re-enabled once both were fixed (honeypot_no_bait, the
+    # class-balanced probe) and the receivers go through the same severity policy as the victims.
+    # Evidence (CIFAR10 p=0.2, HoneypotGuided-v5 r1/r2): the second-hop nodes measured clean in 5 of
+    # 6 checks (0-3.5% signature); the only positive (node 6, 12%) was a neighbour of the honeypot that
+    # had absorbed its bait, and unlearning it cost the non-victims F1. With fast conviction the attack
+    # residue does not spread beyond the attacker's direct neighbours; the recurrence on the victim
+    # was caused by the honeypot's own bait, fixed via honeypot_no_bait.
+    UNLEARN_HINT_ENABLED = True
+
+    async def _forward_unlearn_hint(self, attacker_id, honey_map, patch_size, verified_round,
+                                    local_streak_required, dominant_target, contamination_rounds,
+                                    exclude=frozenset(), ttl=None):
+        """Honeypot-guided only: after cleaning itself, a victim forwards the honey_map one hop to
+        its own neighbours, which aggregated the victim's model during the contamination window.
+
+        Only the attacker's direct neighbours receive the KILL ORDER, but the poison has already
+        spread one hop further through ordinary FedAvg by the time it is convicted. Those second-hop
+        nodes are never cleaned by any baseline, and keep re-contaminating the victim they aggregate
+        with. Observed CIFAR10 p=0.2 2026-10-10 (HoneypotGuided-v4, node 0): after a clean first
+        correction, the watch measured the signature back at 14-30% on every following round and
+        had to re-trigger twice, because node 0's other neighbours (5 and 9) were still carrying it.
+        Receivers do NOT clean blindly: each one first measures its own model with the honeypot's
+        detector (see _control_unlearn_hint_callback) and only unlearns if it is actually
+        contaminated, so uncontaminated nodes pay no cost.
+        """
+        if not self.UNLEARN_HINT_ENABLED or "no_propagation" in self._strategy_flags():
+            return
+        if ttl is None:
+            # v12 floods the network (the backdoor is already everywhere by conviction); otherwise one hop.
+            ttl = 10 if "head_reset" in self._strategy_flags() else 0
+        if ttl < 0:
+            return
+        if self._get_sanitization_strategy() != "honeypot_guided" or not honey_map:
+            return
+        try:
+            neighbors = await self.cm.get_addrs_current_connections(only_direct=True, myself=False)
+            targets = [n for n in neighbors if n not in exclude and n != self.addr]
+            if not targets:
+                return
+            content = json.dumps({
+                "type": "unlearn_hint",
+                "attacker_id": attacker_id,
+                "honey_map": honey_map,
+                "patch_size": patch_size,
+                "verified_round": verified_round,
+                "local_streak_required": local_streak_required,
+                "dominant_target": dominant_target,
+                "contamination_rounds": contamination_rounds,
+                "cleanup_set": sorted(set(getattr(self, "_cleanup_set", ()) or ()) | {self.addr}),
+                "head_reset_seed": self._head_reset_seed,
+                "head_reset_round": self._head_reset_round,
+                "head_reset_depth": self._head_reset_depth,
+                "ttl": ttl,
+                "trigger": (__import__("nebula.core.unlearning_v11", fromlist=["x"]).trigger_to_payload(self._recovered_trigger)
+                            if self._recovered_trigger else None),
+            }, sort_keys=True)
+            # Nodes asked to check themselves are being cleaned, not audited: no bait to them (only
+            # has an effect when this node is the honeypot).
+            self.honeypot_no_bait.update(targets)
+            msg = self.cm.create_message("control", "unlearn_hint", log=content)
+            for n in targets:
+                asyncio.create_task(self.cm.send_message(n, msg))
+            logging.warning(f"[Engine] 📨 Forwarded honeypot unlearning hint (attacker {attacker_id}) to {targets}.")
+        except Exception as e:
+            logging.warning(f"[Engine] Could not forward unlearning hint: {e}")
+
+    async def _control_unlearn_hint_callback(self, source, message):
+        """Second-hop receiver of a honeypot unlearning hint: clean only if verifiably contaminated."""
+        try:
+            raw = getattr(message, "log", "")
+            raw = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+            payload = json.loads(raw)
+            if not isinstance(payload, dict) or payload.get("type") != "unlearn_hint":
+                return
+            attacker_id = payload.get("attacker_id")
+            if attacker_id == self.addr:
+                self._named_as_attacker = True  # keeps a falsely accused honeypot from raising a 2nd false alarm
+            if not attacker_id or attacker_id == self.addr:
+                return
+            if not hasattr(self, "_unlearning_done_for"):
+                self._unlearning_done_for = set()
+            if attacker_id in self._unlearning_done_for:
+                return
+            honey_map = payload.get("honey_map")
+            if not isinstance(honey_map, dict):
+                return
+            honey_map = {int(k): v for k, v in honey_map.items()}
+            patch_size = payload.get("patch_size", 4)
+
+            self._unlearning_done_for.add(attacker_id)
+            # Do not reseed from nodes that are themselves being cleaned.
+            self._cleanup_set = set(payload.get("cleanup_set") or ()) | {attacker_id}
+            self._convicted_attacker = attacker_id
+            if payload.get("head_reset_seed") is not None:
+                self._head_reset_seed = int(payload["head_reset_seed"])
+            if payload.get("head_reset_depth"):
+                self._head_reset_depth = payload["head_reset_depth"]
+            if payload.get("head_reset_round") is not None:
+                self._head_reset_round = int(payload["head_reset_round"])
+            if payload.get("trigger") and self._recovered_trigger is None:
+                from nebula.core.unlearning_v11 import trigger_from_payload
+                self._recovered_trigger = trigger_from_payload(payload["trigger"])
+            ttl = int(payload.get("ttl") or 0)
+            if ttl > 0:
+                # Relay first (cheap), then recover: the whole network should reset in the same round.
+                await self._forward_unlearn_hint(
+                    attacker_id, honey_map, patch_size, payload.get("verified_round"),
+                    payload.get("local_streak_required") or 4, payload.get("dominant_target"),
+                    payload.get("contamination_rounds"), exclude={source, attacker_id}, ttl=ttl - 1,
+                )
+            logging.warning(f"[Engine] 🩺 Unlearning hint from {source}: checking inherited contamination.")
+            await self._maybe_run_unlearning(
+                honey_map, patch_size,
+                verified_round=payload.get("verified_round"),
+                local_streak_required=payload.get("local_streak_required") or 4,
+                dominant_target=payload.get("dominant_target"),
+                contamination_rounds=payload.get("contamination_rounds"),
+            )
+        except Exception as e:
+            logging.error(f"[Engine] Error processing unlearning hint: {e}")
 
     async def _control_block_neighbor_flood_callback(self, source, message):
         """

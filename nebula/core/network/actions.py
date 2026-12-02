@@ -52,6 +52,8 @@ class ControlAction(Enum):
     BLOCK_NEIGHBOR = 102
     BLOCK_NEIGHBOR_FLOOD = 103
     MODEL_RESET_FLOOD = 104
+    UNLEARN_HINT = 105
+    HEAD_RESET_DONE = 106
 
 class DiscoverAction(Enum):
     """

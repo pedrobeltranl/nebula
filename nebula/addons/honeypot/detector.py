@@ -56,6 +56,13 @@ class HoneyDetector:
         # Track where suspicious predictions go (which target labels)
         suspicious_targets = {}  # label -> count
 
+        # Defense in depth: honey_map keys must be int to match y_real (labels[i].item()).
+        # A caller that round-tripped the map through JSON (dict keys become strings) would
+        # otherwise make every "y_real in honey_map" lookup miss, silently misclassifying every
+        # sample as untracked-suspicious instead of raising — fix it here rather than trust callers.
+        if honey_map and not all(isinstance(k, int) for k in honey_map):
+            honey_map = {int(k): v for k, v in honey_map.items()}
+
         for i in range(total):
             y_real = labels[i].item()  # REAL label from dataset
             y_poison = preds_poison[i].item()
@@ -97,7 +104,7 @@ class HoneyDetector:
         # ============================================================================
         target_concentration = 0.0
         dominant_target = None
-        if suspicious_count > 0:
+        if suspicious_count > 0 and suspicious_targets:
             dominant_target = max(suspicious_targets, key=suspicious_targets.get)
             target_concentration = suspicious_targets[dominant_target] / suspicious_count
 

@@ -68,7 +68,8 @@ class CommunicationsManager:
             # Usamos send_message para no bloquear
             neighbors = list(self.connections.keys())
             for neighbor in neighbors:
-                asyncio.create_task(self.send_message(neighbor, msg))
+                # Tagged "sync" so the link-outage emulation spares it: the round barrier is a testbed artifact.
+                asyncio.create_task(self.send_message(neighbor, msg, message_type="sync"))
 
         except Exception as e:
             logging.error(f"[SYNC] Error sending sync signal: {e}")
@@ -688,7 +689,55 @@ class CommunicationsManager:
             asyncio.create_task(self.send_message(neighbor, message))
             if interval > 0: await asyncio.sleep(interval)
 
+    # ------------------------------------------------------------------ intermittent-link emulation
+    # Enabled per scenario by a tag "LO<p>x<d>" in its title (read from <config_dir>/scenario.json, so it reaches
+    # every node, attacker and Oracle included, without controller changes). Every link (unordered node pair)
+    # starts an outage at round r with probability p/100, decided by a hash of (pair, r) so both ends and every
+    # method of the block see the same schedule, and the outage lasts d rounds. During an outage the link drops
+    # every message (models and control: hints, announcements, decoys), except the testbed's round-barrier
+    # signal and the health "alive" probes, so the TCP connection and the topology stay up. Nothing is dropped
+    # before round 1, so the federation start is never lost.
+    _link_outage_cfg = "unset"
+
+    def _link_outage_params(self):
+        if self._link_outage_cfg != "unset":
+            return self._link_outage_cfg
+        cfg = None
+        try:
+            import os, re
+            cdir = self.config.participant.get("tracking_args", {}).get("config_dir")
+            with open(os.path.join(cdir, "scenario.json")) as fh:
+                title = json.load(fh).get("scenario_title", "") or ""
+            m = re.search(r"(?:^|-)LO(\d+)x(\d+)(?:-|$)", title)
+            if m:
+                cfg = (int(m.group(1)) / 100.0, int(m.group(2)))
+                logging.warning(f"[LinkOutage] enabled: start probability {cfg[0]:.2f}, duration {cfg[1]} rounds ({title})")
+        except Exception as e:
+            logging.info(f"[LinkOutage] not enabled ({e})")
+        self._link_outage_cfg = cfg
+        return cfg
+
+    def _link_down(self, dest_addr) -> bool:
+        cfg = self._link_outage_params()
+        if not cfg:
+            return False
+        p, d = cfg
+        r = getattr(self.engine, "round", None)
+        if r is None or r < 1:
+            return False
+        import zlib
+        a, b = sorted((str(self.addr), str(dest_addr)))
+        for start in range(max(1, r - d + 1), r + 1):
+            if zlib.crc32(f"{a}|{b}|{start}".encode()) / 2**32 < p:
+                return True
+        return False
+
     async def send_message(self, dest_addr, message, message_type=""):
+        if message_type != "sync" and self._link_down(dest_addr):
+            self._link_outage_dropped = getattr(self, "_link_outage_dropped", 0) + 1
+            logging.info(f"[LinkOutage] dropped {message_type or 'message'} to {dest_addr} "
+                         f"(round {getattr(self.engine, 'round', None)}, total {self._link_outage_dropped})")
+            return
         is_compressed = message_type in _COMPRESSED_MESSAGES
         if not is_compressed:
             try:
