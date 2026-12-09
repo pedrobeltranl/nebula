@@ -3353,6 +3353,7 @@ class Engine:
                     self.trainer.set_model_parameters(params)
                     logging.info("✅ Model parameters updated successfully.")
                     await self._apply_scheduled_head_reset()
+                    await self._resend_unlearn_hint()
             else:
                 logging.warning(f"⚠️ Aggregation returned None - model NOT updated in round {self.round}")
         except asyncio.TimeoutError:
@@ -4170,6 +4171,13 @@ class Engine:
             return
         if self._get_sanitization_strategy() != "honeypot_guided" or not honey_map:
             return
+        if "head_reset" in self._strategy_flags() and getattr(self, "_hint_resend_args", None) is None:
+            # Remember the hint so _resend_unlearn_hint can repeat it to neighbours that have not announced their
+            # reset yet: a single flood is lost on links that are down at that moment (LO10x2 HPv12 r3, 2026-12-06:
+            # only 4 of 9 honest nodes received it).
+            self._hint_resend_args = (attacker_id, honey_map, patch_size, verified_round, local_streak_required,
+                                      dominant_target, contamination_rounds)
+            self._hint_resend_until = int(self._head_reset_round or self.round or 0) + self.HINT_RESEND_ROUNDS
         try:
             neighbors = await self.cm.get_addrs_current_connections(only_direct=True, myself=False)
             targets = [n for n in neighbors if n not in exclude and n != self.addr]
@@ -4201,6 +4209,27 @@ class Engine:
             logging.warning(f"[Engine] 📨 Forwarded honeypot unlearning hint (attacker {attacker_id}) to {targets}.")
         except Exception as e:
             logging.warning(f"[Engine] Could not forward unlearning hint: {e}")
+
+    HINT_RESEND_ROUNDS = 10  # rounds after the agreed reset round during which the hint is repeated
+
+    async def _resend_unlearn_hint(self):
+        """Called once per round: repeat the hint to direct neighbours that have not announced their reset. Receivers
+        that already processed it ignore it (_unlearning_done_for); a node that missed it gets it once its link is
+        back and, being past the agreed round, resets on receipt."""
+        args = getattr(self, "_hint_resend_args", None)
+        if not args or int(self.round or 0) > getattr(self, "_hint_resend_until", -1):
+            return
+        attacker_id = args[0]
+        exclude = {attacker_id, self.addr} | set(self._neighbor_reset_round.keys())
+        try:
+            neighbors = await self.cm.get_addrs_current_connections(only_direct=True, myself=False)
+        except Exception:
+            return
+        pending = [n for n in neighbors if n not in exclude]
+        if not pending:
+            return
+        logging.info(f"[Unlearn-v12] Re-sending the unlearning hint to neighbours without reset announcement: {pending}")
+        await self._forward_unlearn_hint(*args, exclude=exclude, ttl=10)
 
     async def _control_unlearn_hint_callback(self, source, message):
         """Second-hop receiver of a honeypot unlearning hint: clean only if verifiably contaminated."""

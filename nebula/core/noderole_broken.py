@@ -1960,10 +1960,27 @@ class HoneypotRoleBehavior(AggregatorRoleBehavior):
         self._last_pivot_target = candidate
         self._handover_mode = mode
 
-        # Never open a second handover while one is pending.
+        # Never open a second handover while one is pending, unless it has been pending for
+        # HANDOVER_TIMEOUT_ROUNDS: the transfer or its ACK was lost (e.g. an intermittent link) and the
+        # DecoyNode would otherwise stay frozen for the rest of the run. Then clear it and retry.
         if getattr(self._engine, "_waiting_honeypot_handover", False):
-             logging.info("[Honeypot] ⏳ Handover already pending. Skipping duplicate transfer.")
-             return
+             HANDOVER_TIMEOUT_ROUNDS = 3
+             since = getattr(self._engine, "_handover_pending_since_round", None)
+             now = getattr(self._engine, "round", None)
+             if since is None or now is None or now - since < HANDOVER_TIMEOUT_ROUNDS:
+                 logging.info("[Honeypot] ⏳ Handover already pending. Skipping duplicate transfer.")
+                 return
+             logging.warning(
+                 f"[Honeypot] ⌛ Handover pending since round {since} without ACK (now {now}). "
+                 "Assuming it was lost; clearing it and retrying."
+             )
+             self._engine._waiting_honeypot_handover = False
+             self._engine._handover_pending_since_round = None
+             if hasattr(self._engine, "rb"):
+                 self._engine.rb._pending_handover_id = None
+                 self._engine.rb._pending_pivot_candidate = None
+                 self._engine.rb._pending_honeypot_epoch = None
+                 self._engine.rb._pending_handover_mode = None
 
         # Check if connected (Do not force new connections)
         if candidate not in self._engine.cm.connections:
@@ -2057,6 +2074,7 @@ class HoneypotRoleBehavior(AggregatorRoleBehavior):
             logging.info(f"[Honeypot] 📨 Transfer sent to {candidate}. Waiting for ACK before retiring.")
             # self._defense_active = False # Keep active until confirmed
             self._engine._waiting_honeypot_handover = True
+            self._engine._handover_pending_since_round = getattr(self._engine, "round", None)
             # await self.set_next_role(Role.AGGREGATOR) # Removed: Wait for ACK in engine.py
         except Exception as e:
             logging.error(f"[Honeypot] ❌ Failed to send transfer message to {candidate}: {e}")
